@@ -2598,6 +2598,8 @@ class App extends React.Component<AppProps, AppState> {
                               scale: this.ownerWindow.devicePixelRatio,
                               renderEnvironment: this.renderEnvironment,
                               renderGrid: isGridModeEnabled(this),
+                              renderElementOverlay:
+                                this.props.renderElementOverlay,
                               renderLinks: this.isLinksEnabled(),
                               canvasBackgroundColor:
                                 this.state.viewBackgroundColor,

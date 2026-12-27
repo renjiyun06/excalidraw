@@ -61,6 +61,7 @@ import type {
   GenerateLinkForSelection,
   ImageCache,
   OriginalElementsMap,
+  StaticCanvasRenderConfig,
 } from "@excalidraw/element/types";
 
 import type {
@@ -1130,6 +1131,7 @@ export interface ExcalidrawProps {
   onUserFollow?: (payload: OnUserFollowedPayload) => void;
   children?: React.ReactNode;
   validateEmbeddable?: EmbeddableValidator;
+  renderElementOverlay?: StaticCanvasRenderConfig["renderElementOverlay"];
   renderEmbeddable?: (
     element: NonDeleted<ExcalidrawEmbeddableElement>,
     appState: AppState,

@@ -1,0 +1,63 @@
+import type { Operation } from "./scene";
+
+export type Session = {
+  id: string;
+  name: string;
+  online: boolean;
+  busy: boolean;
+  paused: boolean;
+};
+export type Result = { id: string; status: string; operation?: Operation };
+const labels: Record<string, string> = {
+  unavailable: "会话正忙、已暂停或已离线，请重新选择",
+  "board-busy": "这张画布还有一轮未结束",
+  forbidden: "当前设备没有画布访问权限",
+  cancelled: "本轮已取消",
+  expired: "等待超时，已恢复编辑",
+  "not-found": "未找到本轮或会话，已恢复编辑",
+  "too-large": "画面超过本版传输上限，请精简后再提交",
+  rate: "操作过于频繁，请稍后重试",
+  "invalid-response": "会话未返回有效的画布操作",
+  "invalid-scene": "无法读取画面，请调整后再试",
+  failed: "会话执行失败，原画已保留",
+  disconnected: "暂时无法连接 Rewire",
+};
+export const explain = (code: string) =>
+  labels[code] || "画布请求失败，请稍后重试";
+export function randomHex(win: Window, size: number) {
+  return Array.from(win.crypto.getRandomValues(new Uint8Array(size)), (v) =>
+    v.toString(16).padStart(2, "0"),
+  ).join("");
+}
+const defaults = { "X-Rewire-Canvas": "1", "Content-Type": "application/json" };
+export async function request<T>(
+  win: Window,
+  route: string,
+  board: string,
+  data?: unknown,
+) {
+  const abort = new AbortController();
+  const timer = win.setTimeout(() => abort.abort(), 15000);
+  try {
+    const response = await win
+      .fetch(`/api/canvas/${route}`, {
+        method: data ? "POST" : "GET",
+        headers: { ...defaults, "X-Canvas-Board": board },
+        body: data ? JSON.stringify(data) : undefined,
+        signal: abort.signal,
+        cache: "no-store",
+      })
+      .catch(() => {
+        throw new Error(explain("disconnected"));
+      });
+    const value = await response.json().catch(() => {
+      throw new Error(explain("disconnected"));
+    });
+    if (!response.ok) {
+      throw new Error(explain(value.error));
+    }
+    return value as T;
+  } finally {
+    win.clearTimeout(timer);
+  }
+}

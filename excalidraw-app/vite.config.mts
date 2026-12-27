@@ -1,4 +1,6 @@
 import path from "path";
+import { fileURLToPath } from "node:url";
+import { build as bundle } from "esbuild";
 import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 import svgrPlugin from "vite-plugin-svgr";
@@ -215,6 +217,32 @@ export default defineConfig(({ mode }) => {
       assetsInlineLimit: 0,
     },
     plugins: [
+      // Produce one lazy, self-contained script for the opaque-origin 3D frame.
+      {
+        name: "rewire-3d-viewer",
+        resolveId(id) {
+          return id === "virtual:rewire-viewer" ? "\0rewire-viewer" : null;
+        },
+        async load(id) {
+          if (id !== "\0rewire-viewer") {
+            return null;
+          }
+          const entry = fileURLToPath(
+            new URL("./rewire/viewer.js", import.meta.url),
+          );
+          this.addWatchFile(entry);
+          const result = await bundle({
+            entryPoints: [entry],
+            format: "iife",
+            bundle: true,
+            write: false,
+            minify: true,
+            legalComments: "eof",
+            target: "es2020",
+          });
+          return "export default " + JSON.stringify(result.outputFiles[0].text);
+        },
+      },
       Sitemap({
         hostname: "https://excalidraw.com",
         outDir: "build",

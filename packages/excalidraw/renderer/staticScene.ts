@@ -562,6 +562,16 @@ const prepareStaticScene = ({
             renderState,
           );
 
+          const overlay = renderConfig.renderElementOverlay;
+          if (!isExporting && overlay && element.customData) {
+            withSavedContext(context, () => {
+              context.translate(
+                appState.scrollX + renderState.offset.x,
+                appState.scrollY + renderState.offset.y,
+              );
+              overlay(context, element, allElementsMap);
+            });
+          }
           if (boundTextElement) {
             renderElement(
               boundTextElement,

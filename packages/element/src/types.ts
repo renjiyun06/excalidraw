@@ -815,6 +815,12 @@ export type RenderableElementsMap = NonDeletedElementsMap &
   MakeBrand<"RenderableElementsMap">;
 
 export type StaticCanvasRenderConfig = {
+  /** Editor-only host drawing for elements with customData, before labels, in scene coordinates. */
+  renderElementOverlay?: (
+    context: CanvasRenderingContext2D,
+    element: NonDeletedExcalidrawElement,
+    elements: ElementsMap,
+  ) => void;
   canvasBackgroundColor: ElementsState["viewBackgroundColor"];
   /**
    * Backing-store scale the target canvas was bootstrapped with -- the owner

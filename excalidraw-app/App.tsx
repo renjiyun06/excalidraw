@@ -142,6 +142,8 @@ import DebugCanvas, {
 } from "./components/DebugCanvas";
 import { useSimulatedCollaborators } from "./debugCollaborators";
 import { AIComponents } from "./components/AI";
+import { RewirePanel } from "./rewire/RewirePanel";
+import { revealContent } from "./rewire/embedGeometry";
 import { ExcalidrawPlusIframeExport } from "./ExcalidrawPlusIframeExport";
 import { fontProviders } from "./data/googleFonts";
 
@@ -375,6 +377,7 @@ const initializeScene = async (opts: {
 
 const ExcalidrawWrapper = () => {
   const excalidrawAPI = useExcalidrawAPI();
+  const [rewireLocked, setRewireLocked] = useState(false);
 
   const [errorMessage, setErrorMessage] = useState("");
   const isCollabDisabled = isRunningInIframe();
@@ -962,6 +965,12 @@ const ExcalidrawWrapper = () => {
       })}
     >
       <Excalidraw
+        renderElementOverlay={
+          excalidrawAPI && !isCollaborating && !isRunningInIframe()
+            ? revealContent
+            : undefined
+        }
+        viewModeEnabled={rewireLocked || undefined}
         fontProviders={fontProviders}
         viewportStatusFrame={viewportStatusFrame}
         userToFollow={userToFollow}
@@ -1319,6 +1328,9 @@ const ExcalidrawWrapper = () => {
             scale={window.devicePixelRatio}
             ref={debugCanvasRef}
           />
+        )}
+        {excalidrawAPI && !isCollaborating && !isRunningInIframe() && (
+          <RewirePanel api={excalidrawAPI} onLock={setRewireLocked} />
         )}
       </Excalidraw>
     </div>
