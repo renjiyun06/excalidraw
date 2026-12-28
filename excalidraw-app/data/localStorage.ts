@@ -7,6 +7,7 @@ import type { ExcalidrawElement } from "@excalidraw/element/types";
 import type { AppState } from "@excalidraw/excalidraw/types";
 
 import { STORAGE_KEYS } from "../app_constants";
+import { orderGeometryLayers } from "../rewire/geometry/layers";
 
 export const saveUsernameToLocalStorage = (username: string) => {
   try {
@@ -50,6 +51,7 @@ export const importFromLocalStorage = () => {
   if (savedElements) {
     try {
       elements = JSON.parse(savedElements);
+      if (Array.isArray(elements)) orderGeometryLayers(elements);
     } catch (error: any) {
       console.error(error);
       // Do nothing because elements array is already empty

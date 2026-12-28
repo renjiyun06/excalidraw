@@ -5,6 +5,8 @@ const https = require("node:https");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const MAX = 960 * 1024;
+const VOICE_BLOCK = 512000;
+const VOICE_MAX = 44 + 60 * 32000;
 const ID = /^[a-f0-9]{32}$/;
 const BOARD = /^[a-f0-9]{64}$/;
 
@@ -36,7 +38,15 @@ function gateway(config) {
     const reject = (status, error) => send(status, { error });
     const host = req.headers.host;
     const ip = req.socket.remoteAddress;
-    const peer = ip === "127.0.0.1" ? "192.168.1.5" : ip;
+    // Only the local HTTPS proxy can supply a LAN client address.
+    const forwarded = req.headers["x-forwarded-for"];
+    const peer =
+      ip !== "127.0.0.1"
+        ? ip
+        : typeof forwarded === "string" &&
+          /^192\.168\.1\.\d{1,3}$/.test(forwarded)
+        ? forwarded
+        : "192.168.1.5";
     const origin = req.headers.origin;
     if (
       req.headers["x-rewire-canvas"] !== "1" ||
@@ -48,13 +58,23 @@ function gateway(config) {
       return reject(403, "forbidden");
     }
     const now = Date.now();
-    let rate = rates.get(ip);
+    let rate = rates.get(peer);
     if (!rate || now >= rate.end) {
       rate = { end: now + 60000, count: 0, submits: 0 };
-      rates.set(ip, rate);
+      rates.set(peer, rate);
     }
     if (++rate.count > 180) return reject(429, "rate");
     const route = req.url.split("?")[0];
+    const voiceStart = route === "/api/canvas/turns/voice";
+    const block = /^\/api\/canvas\/turns\/([a-f0-9]{32})\/voice\/([0-3])$/.exec(
+      route,
+    );
+    if ((voiceStart || block) && ip !== "127.0.0.1")
+      return reject(403, "voice-https");
+    const playback =
+      /^\/api\/canvas\/turns\/([a-f0-9]{32})\/(playback|speech\/(\d{1,3}))$/.exec(
+        route,
+      );
     const match = /^\/api\/canvas\/turns\/([a-f0-9]{32})(\/cancel)?$/.exec(
       route,
     );
@@ -69,14 +89,31 @@ function gateway(config) {
         .createHmac("sha256", token)
         .update(boardKey)
         .digest("hex");
-      if (match && req.method === (match[2] ? "POST" : "GET")) {
+      if (playback && req.method === (playback[3] ? "POST" : "GET")) {
+        // Only accept a reference to a server-issued step. Never forward arbitrary text.
+        if (
+          req.headers["transfer-encoding"] ||
+          Number(req.headers["content-length"] || 0) !== 0
+        ) {
+          return reject(400, "invalid-request");
+        }
+        payload = {
+          action: playback[3] ? "speech" : "playback",
+          board,
+          id: playback[1],
+        };
+        if (playback[3]) payload.index = Number(playback[3]);
+      } else if (match && req.method === (match[2] ? "POST" : "GET")) {
         payload = {
           action: match[2] ? "cancel" : "status",
           board,
           id: match[1],
         };
-      } else if (route === "/api/canvas/turns" && req.method === "POST") {
-        if (++rate.submits > 15) return reject(429, "rate");
+      } else if (
+        (route === "/api/canvas/turns" || voiceStart || block) &&
+        req.method === "POST"
+      ) {
+        if (!block && ++rate.submits > 15) return reject(429, "rate");
         if (!(req.headers["content-type"] || "").startsWith("application/json"))
           return reject(415, "invalid-request");
         if (Number(req.headers["content-length"]) > MAX)
@@ -89,33 +126,71 @@ function gateway(config) {
             if (size > MAX) return reject(413, "too-large");
             chunks.push(chunk);
           }
-          const { id, sessionId, scene, preview } = JSON.parse(
-            Buffer.concat(chunks).toString("utf8"),
-          );
-          if (
-            !ID.test(id) ||
-            typeof id !== "string" ||
-            typeof sessionId !== "string" ||
-            !/^node_[A-Za-z0-9_-]{56}$/.test(sessionId) ||
-            typeof preview !== "string" ||
-            preview.length > 550000 ||
-            !/^\/9j\/[A-Za-z0-9+/=]+$/.test(preview) ||
-            !Array.isArray(scene.elements) ||
-            !scene.elements.length ||
-            scene.elements.length > 3000 ||
-            !scene.changes ||
-            !scene.elements.every(
-              (e) =>
-                e &&
-                typeof e.id === "string" &&
-                typeof e.type === "string" &&
-                Number.isFinite(e.x) &&
-                Number.isFinite(e.y),
+          const packet = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if (block) {
+            const { data } = packet;
+            if (
+              typeof data !== "string" ||
+              !data.length ||
+              data.length > Math.ceil(VOICE_BLOCK / 3) * 4 ||
+              data.length % 4 !== 0 ||
+              !/^[a-zA-Z0-9+/]+={0,2}$/.test(data) ||
+              Buffer.byteLength(data, "base64") > VOICE_BLOCK
             )
-          ) {
-            return reject(400, "invalid-scene");
+              return reject(400, "invalid-voice");
+            payload = {
+              action: "voiceBlock",
+              board,
+              id: block[1],
+              index: Number(block[2]),
+              data,
+            };
+          } else {
+            const { id, sessionId, scene, preview, voiceBytes } = packet;
+            if (
+              voiceStart &&
+              (!Number.isSafeInteger(voiceBytes) ||
+                voiceBytes < 9644 ||
+                voiceBytes > VOICE_MAX ||
+                voiceBytes % 2 !== 0)
+            )
+              return reject(400, "invalid-voice");
+            if (
+              !ID.test(id) ||
+              typeof id !== "string" ||
+              typeof sessionId !== "string" ||
+              !/^node_[A-Za-z0-9_-]{56}$/.test(sessionId) ||
+              typeof preview !== "string" ||
+              preview.length > 550000 ||
+              !/^\/9j\/[A-Za-z0-9+/=]+$/.test(preview) ||
+              !Array.isArray(scene.elements) ||
+              (!voiceStart && !scene.elements.length) ||
+              Object.hasOwn(scene, "voiceTranscript") ||
+              scene.elements.length > 3000 ||
+              !scene.changes ||
+              !scene.elements.every(
+                (e) =>
+                  e &&
+                  typeof e.id === "string" &&
+                  typeof e.type === "string" &&
+                  Number.isFinite(e.x) &&
+                  Number.isFinite(e.y),
+              )
+            ) {
+              return reject(400, "invalid-scene");
+            }
+            payload = voiceStart
+              ? {
+                  action: "submitVoice",
+                  board,
+                  id,
+                  sessionId,
+                  scene,
+                  preview,
+                  voiceBytes,
+                }
+              : { action: "submit", board, id, sessionId, scene, preview };
           }
-          payload = { action: "submit", board, id, sessionId, scene, preview };
         } catch {
           return reject(400, "invalid-request");
         }
@@ -153,6 +228,24 @@ function gateway(config) {
                   : value.id === payload.id))
             )
               return reject(502, "unavailable");
+            if (payload.action === "speech" && response.statusCode === 200) {
+              if (
+                typeof value.audio !== "string" ||
+                value.audio.length > 5600000
+              ) {
+                return reject(502, "speech-failed");
+              }
+              const audio = Buffer.from(value.audio, "base64");
+              if (!audio.length) return reject(502, "speech-failed");
+              if (res.destroyed || res.writableEnded) return;
+              res.writeHead(200, {
+                "Content-Type": "audio/mpeg",
+                "Content-Length": audio.length,
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+              });
+              return res.end(audio);
+            }
             send(response.statusCode, value);
           } catch {
             reject(502, "unavailable");

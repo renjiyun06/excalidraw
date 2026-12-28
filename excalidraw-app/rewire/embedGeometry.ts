@@ -6,7 +6,7 @@ import type {
   StaticCanvasRenderConfig,
 } from "@excalidraw/element/types";
 
-import { getContent } from "./embed";
+import { getContent, usesSketchBounds } from "./embed";
 
 type Point = [number, number];
 type Aperture = {
@@ -78,7 +78,8 @@ function measure(el: ExcalidrawElement, map: ElementsMap): Aperture | null {
   let fy = 0;
   let fw = 1;
   let fh = 1;
-  if (el.type === "freedraw" || el.type === "line") {
+  // Do not join the loose ends with a diagonal or crop the page to a U or L.
+  if ((el.type === "freedraw" || el.type === "line") && !usesSketchBounds(el)) {
     polygon = el.points.map(
       ([x, y]): Point => [(el.x + x - x1) / w, (el.y + y - y1) / h],
     );

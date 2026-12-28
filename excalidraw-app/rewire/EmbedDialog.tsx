@@ -31,10 +31,12 @@ const kinds = [
 
 export function EmbedDialog({
   current,
+  byBounds,
   close,
   apply,
 }: {
   current: Content | null;
+  byBounds: boolean;
   close: () => void;
   apply: (data: Content | null) => void;
 }) {
@@ -262,14 +264,18 @@ export function EmbedDialog({
             )}
           </>
         )}
-        <label className="rw-fit">
-          <input
-            type="checkbox"
-            checked={fit === "mask"}
-            onChange={(e) => setFit(e.target.checked ? "mask" : "inside")}
-          />
-          沿外框轮廓裁剪
-        </label>
+        {byBounds ? (
+          <small>按笔迹占据的矩形范围放置，保留原线条。</small>
+        ) : (
+          <label className="rw-fit">
+            <input
+              type="checkbox"
+              checked={fit === "mask"}
+              onChange={(e) => setFit(e.target.checked ? "mask" : "inside")}
+            />
+            沿外框轮廓裁剪
+          </label>
+        )}
         {error && <div role="alert">{error}</div>}
         <div className="rw-compose-actions">
           {current && (

@@ -384,25 +384,194 @@ async function incoming(browser) {
   assert.equal(await p.locator(".rw-window iframe").count(), 0);
   await p.mouse.dblclick(...(await center(p)));
   await doc(p).locator("button").waitFor();
-  await doc(p)
-    .locator("button")
-    .evaluate(
-      (node) =>
-        new Promise((resolve) => {
-          const win = node.ownerDocument.defaultView;
-          win.requestAnimationFrame(() =>
-            win.requestAnimationFrame(() => resolve()),
-          );
-        }),
-    );
-  // Hit the visual center in the editor, accounting for the rotated iframe.
-  await p.mouse.click(...(await center(p)));
+  // A newly attached sandbox can be painted before it receives pointer events.
+  // Move the pointer until the button sees hover, then send exactly one click.
+  const [x, y] = await center(p);
+  const button = doc(p).locator("button");
+  for (let i = 0; i < 15; i++) {
+    await p.mouse.move(x - 2 - (i % 2), y);
+    if (await button.evaluate((el) => el.matches(":hover"))) {
+      break;
+    }
+    await p.waitForTimeout(50);
+  }
+  await doc(p).locator("button:hover").waitFor();
+  await p.mouse.click(x, y);
   await doc(p).locator("button").filter({ hasText: "42" }).waitFor();
   console.log(
     "Passed: imported content waits for explicit interaction, rotated ellipse",
   );
   await p.context().close();
 }
+async function sketch(browser) {
+  const left = {
+    ...rect,
+    id: "left",
+    type: "line",
+    width: 0,
+    height: 368,
+    points: [
+      [0, 0],
+      [0, 368],
+    ],
+  };
+  const sides = {
+    ...free,
+    id: "sides",
+    x: 404,
+    y: 178,
+    width: 480,
+    height: 403,
+    points: [
+      [0, 0],
+      [459, 4],
+      [480, 387],
+      [17, 403],
+    ],
+  };
+  const p = await openBoard(browser, false, [left, sides]);
+  const run = await mock(p);
+  const ids = [left.id, sides.id];
+  const embed = operation(ids, "html", html, "mask");
+  const packet = await run(embed);
+  assert.ok(
+    packet.scene.elements.every((e) => e.canEmbedPart && !e.canClearInside),
+  );
+  assert.ok(!packet.scene.elements[0].canEmbed);
+  assert.ok(
+    packet.scene.elements[1].canEmbed && packet.scene.elements[1].embedByBounds,
+  );
+  const panel = p.locator(".rw-window");
+  const btn = doc(p).locator("button");
+  await btn.waitFor();
+  assert.equal(await panel.evaluate((e) => e.style.clipPath), "");
+  assert.ok((await panel.boundingBox()).width > 490);
+  const host = await panel.getAttribute("data-element");
+  await p.waitForFunction(
+    () => JSON.parse(localStorage.getItem("excalidraw") || "[]").length === 3,
+  );
+  const first = await readScene(p);
+  const frame = first.find((e) => e.id === host);
+  assert.ok(
+    frame.customData.rewireSketchFrame && frame.strokeColor === "transparent",
+  );
+  for (const el of [left, sides]) {
+    const stroke = first.find((e) => e.id === el.id);
+    assert.deepEqual(stroke.points, el.points);
+    assert.deepEqual(stroke.groupIds, frame.groupIds);
+  }
+  await p.keyboard.press("Control+z");
+  await panel.waitFor({ state: "hidden" });
+  await p.waitForFunction(() =>
+    JSON.parse(localStorage.getItem("excalidraw") || "[]")
+      .filter((e) => !e.isDeleted)
+      .every((e) => !e.groupIds.length),
+  );
+  assert.equal((await readScene(p)).length, 2);
+  await p.keyboard.press("Control+Shift+z");
+  await btn.waitFor();
+  const latest = await run(
+    operation(host, "html", html.replace("6 × 7", "updated")),
+  );
+  assert.equal(
+    latest.scene.elements.find((e) => e.id === host).canClearInside,
+    undefined,
+  );
+  assert.ok(latest.scene.elements.every((e) => !e.canEmbedPart));
+  await doc(p).locator("button").filter({ hasText: "updated" }).waitFor();
+  assert.equal(await panel.count(), 1);
+  const beforeMove = await panel.boundingBox();
+  await p.mouse.move(370, 301);
+  await p.mouse.down();
+  await p.mouse.move(425, 335, { steps: 8 });
+  await p.mouse.up();
+  const afterMove = await panel.boundingBox();
+  assert.ok(Math.abs(afterMove.x - beforeMove.x - 55) < 2);
+  assert.ok(Math.abs(afterMove.y - beforeMove.y - 34) < 2);
+  await p.waitForFunction(() =>
+    JSON.parse(localStorage.getItem("excalidraw") || "[]").some(
+      (e) => e.id === "left" && e.x > 420,
+    ),
+  );
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await doc(p).locator("button").filter({ hasText: "updated" }).waitFor();
+  assert.equal(await panel.count(), 1);
+  await p.mouse.click(425, 335);
+  await p.locator(".rw-context button").last().click();
+  await p.locator(".rw-remove").click();
+  await panel.waitFor({ state: "hidden" });
+  await p.waitForFunction(() =>
+    JSON.parse(localStorage.getItem("excalidraw") || "[]")
+      .filter((e) => !e.isDeleted)
+      .every((e) => !e.groupIds.length),
+  );
+  assert.equal((await readScene(p)).length, 2);
+  await run(operation([left.id, "gone"], "html", html));
+  await p.locator(".rewire-toast.error").waitFor();
+  assert.equal(await panel.count(), 0);
+  await run(operation(sides.id, "html", html, "mask"));
+  await btn.waitFor();
+  assert.equal(await panel.getAttribute("data-element"), sides.id);
+  assert.equal(await panel.evaluate((e) => e.style.clipPath), "");
+  assert.ok((await panel.boundingBox()).width > 462);
+  await run({ type: "clearInside", boundaryId: sides.id });
+  await p.locator(".rewire-toast.error").waitFor();
+  assert.equal(await panel.count(), 1);
+  await p.context().close();
+
+  const four = [
+    left,
+    {
+      ...left,
+      id: "top",
+      x: 387,
+      y: 175,
+      width: 462,
+      height: 0,
+      points: [
+        [0, 0],
+        [462, 0],
+      ],
+    },
+    { ...left, id: "right", x: 870 },
+    {
+      ...left,
+      id: "bottom",
+      x: 392,
+      y: 579,
+      width: 450,
+      height: 0,
+      points: [
+        [0, 0],
+        [450, 0],
+      ],
+    },
+  ];
+  const q = await openBoard(browser, false, four);
+  await q.keyboard.press("Control+a");
+  await q.locator(".rw-context button").click();
+  await q.locator(".rw-tabs button").nth(1).click();
+  await q.locator("textarea").fill(html);
+  assert.equal(await q.locator(".rw-fit").count(), 0);
+  await q.locator(".rw-compose-actions button").last().click();
+  await doc(q).locator("button").waitFor();
+  assert.ok((await q.locator(".rw-window").boundingBox()).height > 380);
+  await q.context().close();
+  const r = await openBoard(browser, false, [left, { ...sides, locked: true }]);
+  const fail = await mock(r);
+  const denied = await fail(embed);
+  assert.ok(
+    !denied.scene.elements[1].canEmbedPart &&
+      !denied.scene.elements[1].canEmbed,
+  );
+  await r.locator(".rewire-toast.error").waitFor();
+  assert.equal(await r.locator(".rw-window").count(), 0);
+  await r.context().close();
+  console.log(
+    "Passed: open U, split frame, undo, edit, remove, four-stroke selection, locks, stale ids and clear protection",
+  );
+}
+
 async function main() {
   const browser = await chromium.launch({
     channel: process.env.REWIRE_BROWSER || "msedge",
@@ -414,7 +583,7 @@ async function main() {
     ],
   });
   try {
-    const tests = [drawn, incoming, manual, mobile, web, globe];
+    const tests = [sketch, drawn, incoming, manual, mobile, web, globe];
     for (const test of tests) {
       if (!process.env.REWIRE_CASE || process.env.REWIRE_CASE === test.name) {
         try {

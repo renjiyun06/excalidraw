@@ -39,7 +39,12 @@ const waitForCount = (p, n) =>
     n,
   );
 
-async function openBoard(browser, mobile = false, scene = null) {
+async function openBoard(
+  browser,
+  mobile = false,
+  scene = null,
+  listing = sessions,
+) {
   const ctx = await browser.newContext({
     locale: "zh-CN",
     viewport: mobile
@@ -56,7 +61,7 @@ async function openBoard(browser, mobile = false, scene = null) {
     if (u.origin !== base && !["blob:", "data:"].includes(u.protocol))
       return r.abort();
     if (u.pathname === "/api/canvas/sessions")
-      return r.fulfill({ json: { sessions } });
+      return r.fulfill({ json: { sessions: listing } });
     if (u.pathname.startsWith("/api/")) return r.abort();
     return r.continue();
   });
@@ -82,6 +87,78 @@ async function chooseSession(p) {
     .click();
   await p.locator(".rw-session-menu").waitFor({ state: "hidden" });
   assert.ok((await p.locator(".rw-session").innerText()).includes(idle.name));
+}
+
+async function hostMenu(browser) {
+  const listing = [
+    { ...idle, nodeId: "host-aaaaaa", nodeName: "A 设计主机" },
+    {
+      ...idle,
+      id: sessions[4].id,
+      nodeId: "host-bbbbbb",
+      nodeName: "B 工作站",
+    },
+    { ...sessions[1], nodeId: "host-aaaaaa", nodeName: "A 设计主机" },
+    { ...sessions[2], nodeId: "host-aaaaaa", nodeName: "A 设计主机" },
+    { ...sessions[3], nodeId: "host-cccccc", nodeName: "B 工作站" },
+  ];
+  const p = await openBoard(browser, false, null, listing);
+  const trigger = p.locator(".rw-session");
+  const menu = p.locator(".rw-session-menu");
+  const hosts = menu.locator(".rw-host");
+  const rows = menu.locator(".rw-host-sessions button");
+  await trigger.press("ArrowDown");
+  await hosts.first().waitFor();
+  assert.equal(await hosts.count(), 3);
+  assert.equal(await rows.count(), 0);
+  assert.deepEqual(await menu.locator(".rw-host-count").allTextContents(), [
+    "1/3 空闲",
+    "1/1 空闲",
+    "0/1 空闲",
+  ]);
+  // The two hosts have the same display name. Keep their sessions separate.
+  assert.match(await hosts.nth(1).innerText(), /bbbbbb/);
+  assert.match(await hosts.last().innerText(), /cccccc/);
+  await hosts.first().press("Enter");
+  await rows.last().waitFor();
+  assert.equal(await rows.count(), 3);
+  assert.ok(await rows.nth(1).isDisabled());
+  assert.ok(await rows.nth(2).isDisabled());
+  assert.ok(await p.locator(".rw-action").isDisabled());
+  await p.keyboard.press("ArrowDown");
+  await menu.locator(".rw-host-sessions button:focus").waitFor();
+  await p.keyboard.press("Enter");
+  await menu.waitFor({ state: "hidden" });
+  const chosen = () =>
+    p.evaluate(() => JSON.parse(localStorage.getItem("rewire.session.v1")));
+  assert.equal(await chosen(), listing[0].id);
+  assert.equal(
+    await trigger.locator(".rw-host-name").innerText(),
+    listing[0].nodeName,
+  );
+  await trigger.click();
+  await hosts.last().click();
+  assert.equal(await rows.count(), 1);
+  assert.ok(await rows.first().isDisabled());
+  await hosts.last().click();
+  assert.equal(await rows.count(), 0);
+  await hosts.nth(1).click();
+  assert.equal(await chosen(), listing[0].id);
+  await rows.first().click();
+  assert.equal(await chosen(), listing[1].id);
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await trigger.locator(".rw-host-name").waitFor();
+  assert.match(await trigger.getAttribute("title"), /bbbbbb/);
+  await trigger.click();
+  await menu.locator('[aria-current="true"]').waitFor();
+  assert.equal(await hosts.nth(1).getAttribute("aria-expanded"), "true");
+  assert.equal(await rows.count(), 1);
+  await p.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+  await p.context().close();
+  console.log(
+    "Passed: host groups, idle counts, duplicate names, keyboard and saved selection",
+  );
 }
 
 async function desktop(browser) {
@@ -173,7 +250,9 @@ async function desktop(browser) {
   );
   await submit(p);
   assert.ok(
-    (await p.locator(".rewire-toast").innerText()).includes("先在画布"),
+    (await p.locator(".rewire-toast").innerText()).includes(
+      "请先录音，或在画布上写字、绘图",
+    ),
   );
   assert.equal(posted.length, 0);
 
@@ -481,6 +560,7 @@ async function main() {
   });
   try {
     if (!process.argv.includes("--region")) {
+      await hostMenu(browser);
       await desktop(browser);
       await mobile(browser);
     }

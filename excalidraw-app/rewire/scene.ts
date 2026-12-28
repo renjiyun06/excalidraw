@@ -12,14 +12,27 @@ import type {
   ExcalidrawLinearElement,
 } from "@excalidraw/element/types";
 
+import { geometryOf } from "./geometry/model";
+import { applyDrawing } from "./lesson";
+
 import { canClearInside } from "./boundary";
 import { clearInside } from "./clearInside";
-import { canEmbed, describeContent, replaceContent } from "./embed";
+import {
+  canEmbed,
+  describeContent,
+  replaceContent,
+  usesSketchBounds,
+} from "./embed";
+import { canUseStroke, sketchGroups } from "./sketch";
+
+import type { Drawing, Lesson } from "./lesson";
 
 import type { EmbedOperation } from "./embed";
 
 export type Versions = Record<string, string>;
 export type Operation =
+  | Drawing
+  | Lesson
   | EmbedOperation
   | { type: "clearInside"; boundaryId: string }
   | {
@@ -69,6 +82,8 @@ export const sceneData = (api: API, baseline: Versions) => {
     throw new Error("本版每轮最多支持 3000 个元素");
   }
   const current = versions(elements);
+  const map = api.getSceneElementsMapIncludingDeleted();
+  const occupied = sketchGroups(elements);
   return {
     bounds: getCommonBounds(elements),
     background: api.getAppState().viewBackgroundColor,
@@ -86,23 +101,32 @@ export const sceneData = (api: API, baseline: Versions) => {
       backgroundColor: e.backgroundColor,
       groupIds: e.groupIds,
       frameId: e.frameId,
-      ...(canEmbed(e) &&
-      !(
-        e.frameId &&
-        api.getSceneElementsMapIncludingDeleted().get(e.frameId)?.locked
-      )
-        ? { canEmbed: true }
+      ...(typeof e.customData?.rewireNode === "string" &&
+      /^g[1-9]\d{0,15}$/.test(e.customData.rewireNode)
+        ? { geometryNode: e.customData.rewireNode }
         : {}),
+      ...(!e.customData?.rewireNode && canEmbed(e, map, occupied)
+        ? {
+            canEmbed: true,
+            ...(usesSketchBounds(e) ? { embedByBounds: true } : {}),
+          }
+        : {}),
+      ...(canUseStroke(e, map, occupied) ? { canEmbedPart: true } : {}),
       embed: describeContent(e),
+      ...(e.customData?.rewireGeometry ? { geometry: geometryOf(e) } : {}),
       ...(e.locked ? { locked: true } : {}),
-      ...(canClearInside(e) ? { canClearInside: true } : {}),
+      ...(!e.customData?.rewireNode && canClearInside(e)
+        ? { canClearInside: true }
+        : {}),
       version: e.version,
+      ...(e.type === "text" || e.customData?.rewireTurn
+        ? { isReply: !!e.customData?.rewireTurn }
+        : {}),
       ...(e.type === "text"
         ? {
             text: e.text,
             fontSize: e.fontSize,
             containerId: e.containerId,
-            isReply: !!e.customData?.rewireTurn,
           }
         : {}),
       ...("points" in e ? { points: e.points } : {}),
@@ -119,7 +143,35 @@ export const sceneData = (api: API, baseline: Versions) => {
   };
 };
 
-export async function snapshot(api: API, baseline: Versions) {
+export async function snapshot(
+  api: API,
+  baseline: Versions,
+  emptyBoard?: Document,
+) {
+  if (emptyBoard && !api.getSceneElements().length) {
+    const { scrollX, scrollY, width, height, zoom, viewBackgroundColor } =
+      api.getAppState();
+    const x = -scrollX;
+    const y = -scrollY;
+    const canvas = emptyBoard.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = Math.round(
+      640 * Math.min(3, Math.max(0.25, height / Math.max(1, width))),
+    );
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = viewBackgroundColor;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return {
+      scene: {
+        bounds: [x, y, x + width / zoom.value, y + height / zoom.value],
+        background: viewBackgroundColor,
+        selected: [],
+        changes: changes({}, baseline),
+        elements: [],
+      },
+      preview: canvas.toDataURL("image/jpeg").split(",")[1],
+    };
+  }
   const scene = sceneData(api, baseline);
   const budget = Math.min(
     540000,
@@ -149,7 +201,15 @@ export async function snapshot(api: API, baseline: Versions) {
   throw new Error("预览图过大，请精简后再提交");
 }
 
-export function applyReply(api: API, id: string, operation: Operation) {
+export function applyReply(
+  api: API,
+  id: string,
+  operation: Operation,
+  doc: Document,
+) {
+  if (operation?.type === "lesson" || operation?.type === "draw") {
+    return applyDrawing(api, doc, id, operation);
+  }
   if (operation?.type === "embed") {
     if (!operation.content) {
       throw new Error("会话未返回有效的嵌入内容");

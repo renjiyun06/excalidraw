@@ -12,8 +12,14 @@ import type { ExcalidrawImperativeAPI as API } from "@excalidraw/excalidraw/type
 
 import { EmbedDialog } from "./EmbedDialog";
 import { EmbedDocument } from "./EmbedDocument";
-import { canEmbed, getContent, replaceContent } from "./embed";
+import {
+  canEmbed,
+  getContent,
+  replaceContent,
+  usesSketchBounds,
+} from "./embed";
 import { aperture, clipStyle } from "./embedGeometry";
+import { isSketchFrame, sketchRegion } from "./sketch";
 import "./EmbedLayer.scss";
 
 export function EmbedLayer({
@@ -29,19 +35,29 @@ export function EmbedLayer({
   const elements = useExcalidrawElements();
   const state = useExcalidrawAppState();
   const [active, setActive] = useState("");
-  const [editing, setEditing] = useState("");
+  const [editing, setEditing] = useState<string | string[] | null>(null);
   const layer = useRef<HTMLDivElement>(null);
   const consumedTap = useRef<EventTarget | null>(null);
   const selectedIds = Object.keys(state.selectedElementIds);
   const map = api.getSceneElementsMapIncludingDeleted();
-  const selected = selectedIds.length === 1 ? map.get(selectedIds[0]) : null;
-  const chosen =
-    selected &&
-    canEmbed(selected) &&
-    !(selected.frameId && map.get(selected.frameId)?.locked)
-      ? selected
-      : null;
-  const editTarget = map.get(editing);
+  const selected =
+    selectedIds.length === 1
+      ? map.get(selectedIds[0])
+      : selectedIds
+          .map((id) => map.get(id))
+          .find(
+            (el) =>
+              el &&
+              isSketchFrame(el) &&
+              el.groupIds.length &&
+              selectedIds.every((id) =>
+                map.get(id)?.groupIds.includes(el.groupIds[0]),
+              ),
+          );
+  const chosen = selected && canEmbed(selected, map) ? selected : null;
+  const sketch =
+    !chosen && selectedIds.length > 1 && sketchRegion(selectedIds, map);
+  const editTarget = typeof editing === "string" ? map.get(editing) : null;
   const activeTarget = map.get(active);
   const exit = useCallback(() => {
     setActive("");
@@ -59,7 +75,7 @@ export function EmbedLayer({
       exit();
     }
     if (disabled && editing) {
-      setEditing("");
+      setEditing(null);
     }
   }, [active, inUse, exit, disabled, editing]);
 
@@ -245,7 +261,7 @@ export function EmbedLayer({
   return (
     <div className="rw-embed-layer" ref={layer}>
       {panes}
-      {!disabled && !editing && target && (
+      {!disabled && !editing && (target || sketch) && (
         <div className="rw-context" onKeyDown={(e) => e.stopPropagation()}>
           <Island padding={1}>
             {inUse ? (
@@ -254,12 +270,15 @@ export function EmbedLayer({
               </button>
             ) : (
               <>
-                {content && (
+                {target && content && (
                   <button type="button" onClick={() => setActive(target.id)}>
                     {EmbedIcon}进入交互
                   </button>
                 )}
-                <button type="button" onClick={() => setEditing(target.id)}>
+                <button
+                  type="button"
+                  onClick={() => setEditing(target ? target.id : selectedIds)}
+                >
                   {content ? codeIcon : EmbedIcon}
                   {content ? "编辑内容" : "嵌入内容"}
                 </button>
@@ -268,10 +287,11 @@ export function EmbedLayer({
           </Island>
         </div>
       )}
-      {editing && editTarget && !disabled && (
+      {editing && (editTarget || Array.isArray(editing)) && !disabled && (
         <EmbedDialog
-          current={getContent(editTarget)}
-          close={() => setEditing("")}
+          current={editTarget ? getContent(editTarget) : null}
+          byBounds={!editTarget || usesSketchBounds(editTarget)}
+          close={() => setEditing(null)}
           apply={(value) => {
             const msg = replaceContent(api, editing, value);
             notice(msg);

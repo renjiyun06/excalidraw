@@ -7,7 +7,13 @@ import {
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 export function canClearInside(el: ExcalidrawElement) {
-  if (el.isDeleted || el.width <= 0 || el.height <= 0) {
+  // A placement rectangle inferred from a sketch is never a deletion boundary.
+  if (
+    el.isDeleted ||
+    el.customData?.rewireSketchFrame ||
+    el.width <= 0 ||
+    el.height <= 0
+  ) {
     return false;
   }
   switch (el.type) {

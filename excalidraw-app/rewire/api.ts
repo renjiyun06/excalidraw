@@ -3,12 +3,27 @@ import type { Operation } from "./scene";
 export type Session = {
   id: string;
   name: string;
+  nodeId?: string;
+  nodeName?: string;
   online: boolean;
   busy: boolean;
   paused: boolean;
 };
-export type Result = { id: string; status: string; operation?: Operation };
+export type Result = {
+  id: string;
+  status: string;
+  phase?: "uploading" | "transcribing";
+  operation?: Operation;
+  playable?: boolean;
+};
 const labels: Record<string, string> = {
+  "invalid-voice": "录音无效或上传不完整，请重新录制",
+  "transcription-failed": "语音转写失败，请检查录音后重新提交",
+  "voice-busy": "语音请求较多，请稍后重试",
+  "voice-https": "语音输入需要通过 HTTPS 或本机地址访问",
+  "no-playback": "这条回复还没有讲解，请提交一轮新的问题",
+  "speech-failed": "暂时无法合成语音，请稍后重试",
+  "bad-step": "未找到这个讲解步骤",
   unavailable: "会话正忙、已暂停或已离线，请重新选择",
   "board-busy": "这张画布还有一轮未结束",
   forbidden: "当前设备没有画布访问权限",
