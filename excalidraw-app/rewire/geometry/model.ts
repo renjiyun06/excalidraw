@@ -1,8 +1,14 @@
 import { Geometry } from "./chord-geometry.mjs";
 import { contactFraction, inkBounds, lineStroke } from "./board-ink.mjs";
-import { trackContact } from "./board-tracks.mjs";
+import { applyGeometryFrame, trackContact } from "./board-tracks.mjs";
 
-import type { Graph, Value } from "./chord-geometry.mjs";
+import type {
+  FrameFields,
+  FrameValue,
+  Graph,
+  NodeSpec,
+  Value,
+} from "./chord-geometry.mjs";
 
 export type View = { cx: number; cy: number; scale: number };
 export const paper = { width: 760, height: 480 };
@@ -154,11 +160,21 @@ export type Mark = { id: string; color: string; dashed?: boolean } & (
       sweep: number;
     }
 );
+type Turn = {
+  x: number;
+  y: number;
+  radius: number;
+  start: number;
+  sweep: number;
+};
 type Frame = {
   emit?: (mark: Mark) => void;
   infinite?: boolean;
   focus?: string[];
   parts?: Map<string, number>;
+  values?: ReadonlyMap<string, FrameValue | null>;
+  bounds?: number[];
+  turns?: Turn[];
   selected?: string[];
   coverPoints?: boolean;
   interactive?: boolean;
@@ -245,12 +261,47 @@ export function diagram(
       });
     }
   }
-  const values = new Geometry().load(graph).evaluate();
-  const bounds = inkBounds({ geometry: graph }, []);
+  const values = opts.values ?? new Geometry().load(graph).evaluate();
+  const bounds = opts.bounds ?? inkBounds({ geometry: graph }, []);
+  // Keep a moving point visible even on a rotationally symmetric object.
+  // The guide belongs only to the replay overlay, never the editable marks.
+  for (const turn of opts.turns ?? []) {
+    const [x, y] = pos(turn.x, turn.y);
+    const r = turn.radius * view.scale;
+    if (r < 2) {
+      continue;
+    }
+    const end = turn.start + turn.sweep;
+    const at = (a: number) => [x + r * Math.cos(a), y - r * Math.sin(a)];
+    const [tx, ty] = at(end);
+    const guide = make(svg, "g", {
+      "data-rotation-guide": "",
+      stroke: "#7950d9",
+      "stroke-width": 1.6,
+    });
+    make(guide, "circle", { cx: x, cy: y, r: 8, opacity: 0.55 });
+    const trail = { "stroke-dasharray": "4 5", opacity: 0.65 };
+    if (Math.abs(turn.sweep) >= Math.PI * 2) {
+      make(guide, "circle", { cx: x, cy: y, r, ...trail });
+    } else {
+      make(guide, "path", {
+        ...trail,
+        d: `M${at(turn.start).join(" ")} A${r} ${r} 0 ${
+          Math.abs(turn.sweep) > Math.PI ? 1 : 0
+        } ${turn.sweep < 0 ? 1 : 0} ${tx} ${ty}`,
+      });
+    }
+    make(guide, "circle", { cx: tx, cy: ty, r: 3, fill: "#7950d9" });
+  }
   const curves = make(svg, "g", {});
   const points = make(svg, "g", {});
   const labels = make(svg, "g", {});
   const occupied: number[][] = [];
+  // Keep centre labels clear of the angle and place the moving point's
+  // label outside its orbit, without turning the lettering itself.
+  const pivots = new Set(
+    graph.nodes.filter((n) => n.type === "rotation").map((n) => n.parents[1]),
+  );
   for (const val of values.values()) {
     if (val?.kind === "point") {
       const [x, y] = pos(val.x, val.y);
@@ -356,6 +407,20 @@ export function diagram(
             [25, 0],
             [-25, 0],
           ];
+      if (isPoint && pivots.has(n.id)) {
+        choices.unshift([-16, 17]);
+      } else if (isPoint && n.type === "rotation") {
+        const center = values.get(n.parents[1]);
+        if (center?.kind === "point") {
+          const [cx, cy] = pos(center.x, center.y);
+          const direction = Math.atan2(y - cy, x - cx);
+          const distance = Math.max(24, w / 2 + 12);
+          choices.unshift([
+            Math.cos(direction) * distance,
+            Math.sin(direction) * distance,
+          ]);
+        }
+      }
       const [dx, dy] =
         choices.find(
           ([a, b]) =>
@@ -398,7 +463,36 @@ export function diagram(
         text: s,
       });
     };
+    // A circle or arc seen edge-on during a fold isn't circular. Keep its
+    // projected outline visible even at the instant it lies on the axis.
+    if (v.kind === "polyline") {
+      const path = v.points.map((p) => pos(p.x, p.y));
+      if (path.length === 2) {
+        line(path[0], path[1]);
+      } else {
+        draw("polyline", { points: path.map((p) => p.join(",")).join(" ") });
+      }
+      continue;
+    }
     const [x, y] = pos(v.x, v.y);
+    if (v.kind === "ellipse") {
+      const rx = v.rx * view.scale;
+      const ry = v.ry * view.scale;
+      if (ry < 0.01) {
+        line([x - rx * v.ux, y + rx * v.uy], [x + rx * v.ux, y - rx * v.uy]);
+      } else {
+        draw("ellipse", {
+          cx: x,
+          cy: y,
+          rx,
+          ry,
+          transform: `rotate(${
+            (-Math.atan2(v.uy, v.ux) * 180) / Math.PI
+          } ${x} ${y})`,
+        });
+      }
+      continue;
+    }
     const arc = (
       x: number,
       y: number,
@@ -538,11 +632,10 @@ export function diagram(
 
 // Each step names its constructions. Supply missing dependencies no later than
 // their first child, and keep unassigned changes for the final step.
-export function planGraph(
+export function constructionSchedule(
   graph: Graph,
   initial: Graph | undefined,
   steps: { focus?: string[] }[],
-  view?: View,
 ) {
   const old = new Map(initial?.nodes.map((n) => [n.id, n]));
   const targets = new Map(graph.nodes.map((n) => [n.id, n]));
@@ -566,6 +659,126 @@ export function planGraph(
       }
     }
   }
+  return { when, at, old, targets };
+}
+
+type Change = { from: FrameFields; to: FrameFields };
+
+// Use one outer point per rotating group so the sides of a triangle do
+// not each leave a separate trail. All angles here are in math coordinates.
+function turnGuide(
+  object: Value,
+  center: Value,
+  from: number,
+  current: number,
+): Turn {
+  const dx = object.x - center.x;
+  const dy = object.y - center.y;
+  let edge = [dx, dy];
+  if (object.kind === "line") {
+    const a = [object.x1 - center.x, object.y1 - center.y];
+    const b = [object.x2 - center.x, object.y2 - center.y];
+    edge = Math.hypot(...a) > Math.hypot(...b) ? a : b;
+  } else if (object.kind === "circle" || object.kind === "arc") {
+    const angle = object.kind === "arc" ? object.start : Math.atan2(dy, dx);
+    edge = [dx + object.r * Math.cos(angle), dy + object.r * Math.sin(angle)];
+  }
+  return {
+    x: center.x,
+    y: center.y,
+    radius: Math.hypot(...edge),
+    start: Math.atan2(edge[1], edge[0]) + (from * Math.PI) / 180,
+    sweep: ((current - from) * Math.PI) / 180,
+  };
+}
+
+// New images depart from the identity. For a revision of the same object,
+// resume at the previous value, including signed and multi-turn angles.
+function changeFor(
+  node: NodeSpec,
+  previous?: NodeSpec,
+): Change | "fold" | undefined {
+  const prior =
+    previous?.type === node.type &&
+    node.parents.length === previous.parents.length &&
+    node.parents.every((id, i) => id === previous.parents[i])
+      ? previous
+      : undefined;
+  switch (node.type) {
+    case "point":
+      if (prior && (node.x !== prior.x || node.y !== prior.y)) {
+        return {
+          from: { x: prior.x, y: prior.y },
+          to: { x: node.x, y: node.y },
+        };
+      }
+      break;
+    case "rotation":
+      if (node.angle !== (prior?.angle ?? 0)) {
+        return {
+          from: { angle: prior?.angle ?? 0 },
+          to: { angle: node.angle },
+        };
+      }
+      break;
+    case "dilation":
+      if (node.factor !== (prior?.factor ?? 1)) {
+        return {
+          from: { factor: prior?.factor ?? 1 },
+          to: { factor: node.factor },
+        };
+      }
+      break;
+    case "translation":
+      if (!prior) {
+        return {
+          from: { translationProgress: 0 },
+          to: { translationProgress: 1 },
+        };
+      }
+      break;
+    case "reflection":
+      return prior ? undefined : "fold";
+  }
+}
+
+// Manual replay has no narration to group related actions. Consecutive
+// copies using the same transform can share one step, just like a lesson.
+export function replaySteps(graph: Graph) {
+  const steps: { type: string; focus: string[] }[] = [];
+  let group = "";
+  for (const node of graph.nodes) {
+    const step = steps.at(-1);
+    const key = changeFor(node)
+      ? [node.type, ...node.parents.slice(1), node.angle, node.factor].join(":")
+      : "";
+    if (
+      step &&
+      group &&
+      (key === group ||
+        (node.type === "segment" &&
+          node.parents.every((id) => step.focus.includes(id))))
+    ) {
+      step.focus.push(node.id);
+    } else {
+      steps.push({ type: node.type, focus: [node.id] });
+      group = key;
+    }
+  }
+  return steps;
+}
+
+export function planGraph(
+  graph: Graph,
+  initial: Graph | undefined,
+  steps: { focus?: string[] }[],
+  view?: View,
+) {
+  const { when, at, old, targets } = constructionSchedule(
+    graph,
+    initial,
+    steps,
+  );
   return (index: number) => {
     const nodes = graph.nodes.map(
       (n) => (when.get(n.id)! > index && old.get(n.id)) || n,
@@ -583,12 +796,30 @@ export function planGraph(
     } catch {
       shown = { ...shown, nodes: graph.nodes };
     }
-    const values = new Geometry().load(shown).evaluate();
+    const kernel = new Geometry().load(shown);
+    const values = kernel.evaluate();
     const bounds = inkBounds({ geometry: shown }, []);
     const timing = new Map<string, [number, number]>();
+    const moves = new Map<string, Change | "fold">();
+    const layers = new Map<string, number>();
     let last = 0;
-    for (const n of nodes) {
+    for (const n of shown.nodes) {
       const phase = when.get(n.id) ?? -1;
+      // Finish the source drawing first. All sibling transforms (even a
+      // mix of points and sides) move together. Only a transform of another
+      // moving image needs a later interval. Dependent edges, measurements
+      // and labels follow their parents throughout the same interval.
+      const move = phase === index && changeFor(n, old.get(n.id));
+      if (move) {
+        moves.set(n.id, move);
+      }
+      const layer =
+        Math.max(0, ...n.parents.map((p) => layers.get(p) ?? 0)) +
+        (move ? 1 : 0);
+      if (layer && (phase <= index || old.has(n.id))) {
+        layers.set(n.id, layer);
+        continue;
+      }
       if (phase !== index) {
         if (phase < index || old.has(n.id)) {
           timing.set(n.id, [-1, -1]);
@@ -626,6 +857,25 @@ export function planGraph(
       timing.set(n.id, [start, stop]);
       last = Math.max(last, stop);
     }
+    const start = last;
+    const span = Math.max(1.25, start * 1.5);
+    const changes: (Change & { id: string; startMs: number; endMs: number })[] =
+      [];
+    const folds = new Map<string, { startMs: number; endMs: number }>();
+    const begins = (layer: number) => start + span * (layer - 1);
+    for (const [id, move] of moves) {
+      const layer = layers.get(id)!;
+      const interval = {
+        startMs: begins(layer) * 1000,
+        endMs: begins(layer + 1) * 1000,
+      };
+      if (move === "fold") {
+        folds.set(id, interval);
+      } else {
+        changes.push({ id, ...move, ...interval });
+      }
+      last = Math.max(last, begins(layer + 1));
+    }
     const progress = (fraction: number) => {
       const parts = new Map<string, number>();
       for (const [id, [from, to]] of timing) {
@@ -634,8 +884,62 @@ export function planGraph(
           to < 0 ? 1 : clamp((fraction * last - from) / (to - from)),
         );
       }
+      for (const [id, layer] of layers) {
+        // Move a complete copy. A partial stroke here would shorten a
+        // rotating segment and reveal only part of a polygon.
+        if (old.has(id) || fraction * last > begins(layer)) {
+          parts.set(id, 1);
+        }
+      }
       return parts;
     };
-    return { graph: shown, progress, seconds: Math.max(1.1, last * 1.25) };
+    const sample = (fraction: number, reduced = false) => {
+      const t = clamp(fraction);
+      const frame = { parts: progress(t), bounds, values };
+      if (!moves.size || t === 1) {
+        return frame;
+      }
+      const state = new Map<string, FrameFields>();
+      const duration = last * 1000;
+      applyGeometryFrame(
+        changes,
+        folds,
+        t * duration,
+        duration,
+        state,
+        reduced,
+      );
+      const turns = new Map<string, Turn>();
+      for (const { id, from, to } of changes) {
+        const angle = state.get(id)?.angle;
+        if (angle == null || angle === from.angle || angle === to.angle) {
+          continue;
+        }
+        const node = targets.get(id)!;
+        const [source, pivot] = node.parents;
+        const object = values.get(source);
+        const center = values.get(pivot);
+        if (!object || !center || (node.hidden ?? node.auxiliary)) {
+          continue;
+        }
+        const guide = turnGuide(object, center, from.angle!, angle);
+        const key = `${pivot}:${from.angle}:${to.angle}`;
+        if ((turns.get(key)?.radius ?? 0) < guide.radius) {
+          turns.set(key, guide);
+        }
+      }
+      return {
+        ...frame,
+        values: kernel.evaluate(state),
+        turns: [...turns.values()],
+      };
+    };
+    return {
+      graph: shown,
+      progress,
+      sample,
+      moving: moves.size > 0,
+      seconds: Math.max(1.1, last * 1.25),
+    };
   };
 }

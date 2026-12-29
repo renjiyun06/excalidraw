@@ -1,10 +1,18 @@
 import type { Operation } from "./scene";
 
+export type SessionGroup = {
+  id: string;
+  name: string;
+  project: boolean;
+};
+
 export type Session = {
   id: string;
   name: string;
   nodeId?: string;
   nodeName?: string;
+  // Display-only ancestors, from the host down. Legacy servers omit this.
+  trail?: SessionGroup[];
   online: boolean;
   busy: boolean;
   paused: boolean;

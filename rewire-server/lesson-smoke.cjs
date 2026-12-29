@@ -339,6 +339,10 @@ async function run(browser, mobile) {
   );
   await main.click();
   await p.locator('.rw-play-main[title="继续播放"]').waitFor();
+  const settleCamera = () =>
+    stage.locator(".rw-stage-paper").evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+    });
   const count = (id) => stage.locator('[data-node="' + id + '"]').count();
   assert.ok(await count("g1"));
   assert.equal(await count("g4"), 0);
@@ -368,6 +372,7 @@ async function run(browser, mobile) {
     () => !!document.querySelector(".rw-stage [data-node=g6]"),
   );
   assert.equal(await count("g8"), 0);
+  await settleCamera();
   await snap(p, mobile ? "arcs-mobile" : "arcs");
   await next.click();
   await p.waitForFunction(
@@ -380,6 +385,7 @@ async function run(browser, mobile) {
     .first()
     .waitFor({ state: "attached" });
   await stage.locator("[data-step-object]:visible").first().waitFor();
+  await settleCamera();
   await snap(p, mobile ? "final-mobile" : "final");
   await back.click();
   await p.waitForFunction(
@@ -415,6 +421,695 @@ async function run(browser, mobile) {
   );
 }
 const autAttr = (p) => p.locator(".rw-auto").getAttribute("aria-checked");
+async function subtitles(browser, mobile) {
+  const p = await openBoard(browser, mobile, seed);
+  const response = structuredClone(lesson);
+  const caption =
+    "先看线段的两个端点，把圆规的开口固定为线段的长度。分别以这两个端点为圆心，画出两个大小相同的圆。最后连接它们的两个交点。";
+  response.steps[0] = { caption, durationMs: 16000 };
+  const { seen } = await setup(p, response);
+  await submit(p);
+  await p.waitForFunction(() => {
+    const a = document.querySelector(".rewire-bar audio");
+    return a?.src.startsWith("blob:") && !a.paused && a.currentTime > 0.1;
+  });
+  const main = p.locator(".rw-play-main");
+  await main.click();
+  await p.locator('.rw-play-main[title="继续播放"]').waitFor();
+  const sub = p.locator(".rw-caption");
+  const track = p.locator('.rw-playback input[type="range"]');
+  const length = await p
+    .locator(".rewire-bar audio")
+    .evaluate((el) => el.duration);
+  const seek = (time) =>
+    track.evaluate((el, t) => {
+      const win = el.ownerDocument.defaultView;
+      Object.getOwnPropertyDescriptor(
+        win.HTMLInputElement.prototype,
+        "value",
+      ).set.call(el, t);
+      el.dispatchEvent(new win.Event("input", { bubbles: true }));
+    }, time);
+  const first = await sub.textContent();
+  assert.equal(first, "先看线段的两个端点，");
+  await seek(length * 0.3);
+  assert.equal(await sub.textContent(), "把圆规的开口固定为线段的长度。");
+  const sizes = mobile
+    ? [
+        [390, 844],
+        [320, 568],
+        [360, 740],
+        [740, 320],
+        [667, 375],
+      ]
+    : [
+        [1350, 800],
+        [800, 600],
+        [720, 550],
+        [1024, 460],
+      ];
+  for (const [width, height] of sizes) {
+    await p.setViewportSize({ width, height });
+    await p.evaluate(
+      () =>
+        new Promise((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(done)),
+        ),
+    );
+    const bounds = await sub.boundingBox();
+    const bar = await p.locator(".rw-toolbar").boundingBox();
+    const area = await p.locator(".rw-stage-area").boundingBox();
+    const metrics = await sub.evaluate((el) => {
+      const s = el.ownerDocument.defaultView.getComputedStyle(el);
+      return [
+        el.scrollWidth - el.clientWidth,
+        el.clientHeight -
+          parseFloat(s.paddingTop) -
+          parseFloat(s.paddingBottom),
+        parseFloat(s.lineHeight),
+      ];
+    });
+    assert.ok(
+      Math.abs(bounds.x + bounds.width / 2 - width / 2) < 2,
+      "subtitle should be centered",
+    );
+    assert.ok(bounds.x >= 0 && bounds.y + bounds.height < bar.y);
+    assert.ok(
+      bounds.y >= area.y + area.height - 1,
+      "subtitles must not cover the drawing",
+    );
+    assert.ok(
+      metrics[0] <= 1 && metrics[1] <= 2 * metrics[2] + 1,
+      "two lines, no scroll",
+    );
+    assert.ok(
+      bar.x >= 0 &&
+        bar.x + bar.width <= width + 1 &&
+        bar.y + bar.height <= height,
+    );
+    assert.ok(
+      await p
+        .locator(".rw-playback")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      "controls fit",
+    );
+    assert.ok(bar.height < 85, "compact controls");
+    await snap(p, "captions-" + width);
+  }
+  assert.equal(await sub.textContent(), "把圆规的开口固定为线段的长度。");
+  const parts = [];
+  for (let i = 0; i <= 24; i++) {
+    await seek((i * length) / 24);
+    const current = await sub.textContent();
+    if (current !== parts.at(-1)) parts.push(current);
+  }
+  assert.equal(parts.join(""), caption);
+  await seek(15);
+  assert.equal(await sub.textContent(), parts.at(-1));
+  await seek(0);
+  assert.equal(await sub.textContent(), first);
+  await p.locator('.rw-transport [title="切换播放速度"]').click();
+  await main.click();
+  await p.waitForFunction(
+    (s) => document.querySelector(".rw-caption").textContent !== s,
+    first,
+  );
+  assert.equal(
+    await p.locator(".rewire-bar audio").evaluate((a) => a.playbackRate),
+    1.25,
+  );
+  await p.locator('.rw-transport [title="下一步"]').click();
+  await p.getByText(lesson.steps[1].caption, { exact: true }).waitFor();
+  await p.locator(".rw-play-head button").click();
+  await p.locator(".rw-playback").waitFor({ state: "hidden" });
+  await p.locator(".rw-listen").waitFor();
+  assert.equal(new Set(seen).size, seen.length);
+  await p.context().close();
+  console.log(
+    "Passed subtitles, stage clearance, compact controls, pause, seek, rate, skip",
+    mobile ? "phone" : "desktop",
+  );
+}
+
+const regions = [
+  {
+    id: "blue",
+    type: "rectangle",
+    x: 120,
+    y: 120,
+    width: 288,
+    height: 192,
+    strokeColor: "#1864ab",
+    backgroundColor: "#e7f5ff",
+    fillStyle: "solid",
+    roughness: 1,
+    version: 1,
+    versionNonce: 1,
+  },
+  {
+    ...seed[0],
+    id: "length",
+    text: "6",
+    x: 254,
+    y: 80,
+    width: 18,
+    height: 34,
+    fontSize: 28,
+    strokeColor: "#1864ab",
+  },
+  {
+    ...seed[0],
+    id: "width",
+    text: "4",
+    x: 86,
+    y: 198,
+    width: 18,
+    height: 34,
+    fontSize: 28,
+    strokeColor: "#1864ab",
+  },
+  { ...seed[0], id: "other", x: -16000, y: -5000, text: "另一道题" },
+];
+const areaLesson = {
+  type: "lesson",
+  steps: [
+    { caption: "看蓝色长方形，长是六，宽是四。", focus: ["blue"] },
+    { caption: "六乘四，面积是二十四。", focus: [] },
+    { caption: "换个地方，画一个长八、宽三的长方形。", focus: [] },
+    { caption: "八乘三，面积也是二十四。", focus: [] },
+    { caption: "回到蓝色长方形。形状不同，面积相同。", focus: ["step:1"] },
+  ],
+  draw: [
+    [],
+    [
+      {
+        type: "text",
+        text: "6 × 4 = 24",
+        x: 180,
+        y: 194,
+        size: 34,
+        color: "#1864ab",
+      },
+    ],
+    [
+      {
+        type: "rectangle",
+        x: 5120,
+        y: 1120,
+        width: 384,
+        height: 144,
+        color: "#087f5b",
+      },
+      { type: "text", x: 5304, y: 1084, text: "8", size: 28, color: "#087f5b" },
+      { type: "text", x: 5088, y: 1175, text: "3", size: 28, color: "#087f5b" },
+    ],
+    [
+      {
+        type: "text",
+        text: "8 × 3 = 24",
+        x: 5228,
+        y: 1170,
+        size: 34,
+        color: "#087f5b",
+      },
+    ],
+    [],
+  ],
+};
+async function setBoardZoom(p, percent) {
+  const trigger = p
+    .locator('[data-testid="zoom-menu-trigger"], .reset-zoom-button')
+    .first();
+  const current = parseInt(await trigger.textContent(), 10);
+  const increase = percent > current;
+  const menu = await p.locator('[data-testid="zoom-menu-trigger"]').count();
+  if (menu) await trigger.click();
+  const button = menu
+    ? p.locator(
+        increase
+          ? '[data-testid="zoom-menu-zoomIn"]'
+          : '[data-testid="zoom-menu-zoomOut"]',
+      )
+    : p.locator(increase ? ".zoom-in-button" : ".zoom-out-button").first();
+  for (let n = 0; n < Math.abs(percent - current) / 10; n++)
+    await button.click();
+  if (menu) await p.keyboard.press("Escape");
+  assert.equal(await trigger.textContent(), percent + "%");
+}
+async function camera(browser, mobile) {
+  const p = await openBoard(browser, mobile, [
+    ...regions,
+    {
+      ...regions[0],
+      id: "between",
+      type: "ellipse",
+      x: 2620,
+      y: 580,
+      width: 320,
+      height: 230,
+      backgroundColor: "#ffd43b",
+      strokeColor: "#e67700",
+    },
+  ]);
+  await p.emulateMedia({ reducedMotion: "no-preference" });
+  const reply = structuredClone(areaLesson);
+  reply.steps.splice(4, 0, { caption: "这一段只讲解。", focus: [] });
+  reply.draw.splice(4, 0, []);
+  reply.steps.push({ caption: "再回看刚画出的长方形。", focus: ["step:3"] });
+  reply.draw.push([]);
+  await setup(p, reply);
+  const editor = () =>
+    p.evaluate(() => {
+      const { scrollX, scrollY, zoom } = JSON.parse(
+        localStorage.getItem("excalidraw-state") || "{}",
+      );
+      return [scrollX, scrollY, zoom];
+    });
+  await p.locator(".rw-auto").click();
+  let zoom = mobile ? 1 : 0.5;
+  if (!mobile) await setBoardZoom(p, 50);
+  await submit(p);
+  await waitForCount(p, 10);
+  const before = await editor(),
+    scene = await readScene(p);
+  await p.locator(".rw-listen:not([data-preparing])").click();
+  const view = () =>
+    p.locator(".rw-stage-paper").evaluate((el) => {
+      const m = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+      return [
+        Math.round(-m.e / m.a),
+        Math.round(-m.f / m.a),
+        Number(m.a.toFixed(3)),
+      ];
+    });
+  const seek = async (x) => {
+    await p.locator(".rw-playback input:enabled").evaluate((el, x) => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      ).set.call(el, Number(el.max) * x);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }, x);
+    const position = await view();
+    assert.equal(
+      position[2],
+      zoom,
+      "playback must use the editor zoom, including mid-pan",
+    );
+    return position;
+  };
+  const step = async (n, back = false) => {
+    if (n !== 1)
+      await p
+        .locator(
+          back
+            ? '.rw-transport [title="上一步"]'
+            : '.rw-transport [title="下一步"]',
+        )
+        .click();
+    await p.locator('.rw-stage[data-phase="' + n + '"]').waitFor();
+    await p.waitForFunction(() => {
+      const a = document.querySelector(".rewire-bar audio");
+      return (
+        document.querySelector(".rw-play-main")?.title === "暂停" &&
+        !a?.paused &&
+        a.currentTime > 0.08
+      );
+    });
+    await p.locator(".rw-play-main").click();
+    await p.locator('.rw-play-main[title="继续播放"]').waitFor();
+    if (n === 3 || (n === 6 && !back)) {
+      // Scrub through both directions. A crossfade or teleport cannot pass.
+      const midpoint = zoom === 0.5 ? 0.135 : zoom === 0.8 ? 0.165 : 0.23;
+      const a = await seek(0.045);
+      const b = await seek(midpoint);
+      const middle = await p.locator(".rw-stage-paper").evaluate((el) => {
+        const patches = el.querySelectorAll(".rw-stage-base canvas");
+        const layer = patches[0];
+        if (!layer) return null;
+        const [r, g, b] = layer
+          .getContext("2d")
+          .getImageData(layer.width / 2, layer.height / 2, 1, 1).data;
+        return {
+          layers: patches.length,
+          yellow: r > 220 && g > 150 && b < 110,
+          opaque: getComputedStyle(el).opacity === "1",
+          detail: getComputedStyle(patches[1].parentElement).opacity,
+        };
+      });
+      assert.deepEqual(middle, {
+        layers: 3,
+        yellow: true,
+        opaque: true,
+        detail: "1",
+      });
+      assert.ok(b[0] > 1850 && b[0] < 3900, JSON.stringify(b));
+      await snap(p, "moving-" + n + (mobile ? "-mobile" : ""));
+      await p.waitForTimeout(130);
+      assert.deepEqual(await view(), b);
+      const c = await seek(0.4);
+      const order = n === 3 ? [a, b, c] : [c, b, a];
+      for (const axis of [0, 1]) {
+        assert.ok(
+          order[0][axis] < b[axis] && b[axis] < order[2][axis],
+          JSON.stringify(order),
+        );
+      }
+      assert.deepEqual(await seek(midpoint), b);
+    } else if (n === 7) {
+      assert.deepEqual(await seek(0.04), right);
+    }
+    const position = await seek(0.99);
+    if (n === 1) {
+      const shape = p.locator(".rw-stage-light").last();
+      const rect = await shape.boundingBox();
+      const { width, height } = p.viewportSize();
+      assert.ok(
+        Math.abs(rect.x + rect.width / 2 - width / 2) < 1,
+        JSON.stringify(rect),
+      );
+      assert.ok(
+        Math.abs(rect.y + rect.height / 2 - height / 2) < 1,
+        JSON.stringify(rect),
+      );
+      assert.ok(Math.abs(rect.width - (288 + 8) * zoom) < 0.1);
+    }
+    if (n === 2 || n === 4 || n === 6)
+      await snap(p, "camera-" + n + (mobile ? "-mobile" : ""));
+    return position;
+  };
+  const left = await step(1);
+  assert.deepEqual(left, [264, 216, zoom]);
+  assert.deepEqual(await step(2), left);
+  const right = await step(3);
+  assert.deepEqual(right, [5296, 1174, zoom]);
+  assert.deepEqual(await step(4), right);
+  assert.deepEqual(await step(5), right);
+  assert.deepEqual(await step(6), left);
+  await p.emulateMedia({ reducedMotion: "reduce" });
+  assert.deepEqual(await step(7), right);
+  await p.emulateMedia({ reducedMotion: "no-preference" });
+  assert.deepEqual(await step(6, true), left);
+  await p.keyboard.press("Escape");
+  await p.locator(".rw-stage").waitFor({ state: "hidden" });
+  assert.deepEqual(await editor(), before);
+  assert.deepEqual(await readScene(p), scene);
+  if (!mobile) {
+    // Reopen the same recording after manually changing zoom. Even when
+    // the target no longer fits, it must stay centred at the chosen scale.
+    for (const percent of [80, 150, 240]) {
+      await setBoardZoom(p, percent);
+      zoom = percent / 100;
+      await p.locator(".rw-listen:not([data-preparing])").click();
+      assert.deepEqual(await step(1), [264, 216, zoom]);
+      assert.deepEqual(await step(2), [264, 216, zoom]);
+      assert.deepEqual(await step(3), [5296, 1174, zoom]);
+      await p.keyboard.press("Escape");
+      await p.locator(".rw-stage").waitFor({ state: "hidden" });
+      assert.equal(
+        await p
+          .locator('[data-testid="zoom-menu-trigger"], .reset-zoom-button')
+          .first()
+          .textContent(),
+        percent + "%",
+      );
+    }
+  }
+  await p.context().close();
+  console.log(
+    "Passed",
+    mobile ? "phone" : "desktop",
+    "centred fixed-scale travel, pause, scrub, return, reduced motion, untouched editor",
+    left,
+    right,
+  );
+}
+
+// Two separate drawings, each assembled in two speech steps.
+async function figures(browser, mobile) {
+  const p = await openBoard(browser, mobile, [regions[3]]);
+  const line = (x, y, ...points) => ({
+    type: "line",
+    x,
+    y,
+    points: [[0, 0], ...points],
+  });
+  const reply = {
+    type: "lesson",
+    steps: [
+      { caption: "画出左半边。", focus: [] },
+      { caption: "补齐右半边。", focus: [] },
+      { caption: "再画一条水平边。", focus: [] },
+      { caption: "加上竖直边。", focus: [] },
+      { caption: "再看第一幅。", focus: ["step:1"] },
+    ],
+    draw: [
+      [line(350, 220, [0, 240]), line(215, 420, [70, -140], [70, 0], [0, 0])],
+      [line(485, 420, [-70, -140], [-70, 0], [0, 0]), line(285, 280, [130, 0])],
+      [line(1600, 400, [160, 0])],
+      [line(1600, 400, [0, -160])],
+      [],
+    ],
+  };
+  await setup(p, reply);
+  if (!mobile) await setBoardZoom(p, 80);
+  await submit(p);
+  const zoom = mobile ? 1 : 0.8;
+  const left = [350, 340, zoom],
+    right = [1680, 320, zoom];
+  const view = () =>
+    p.locator(".rw-stage-paper").evaluate((el) => {
+      const m = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+      return [Math.round(-m.e / m.a), Math.round(-m.f / m.a), m.a];
+    });
+  const seek = async (ratio) => {
+    await p.locator(".rw-playback input:enabled").evaluate((el, v) => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      ).set.call(el, Number(el.max) * v);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }, ratio);
+    return view();
+  };
+  const phase = async (n, dir) => {
+    if (dir) await p.locator('.rw-transport [title="' + dir + '"]').click();
+    await p.locator('.rw-stage[data-phase="' + n + '"]').waitFor();
+    await p.waitForFunction(() => {
+      const audio = document.querySelector(".rewire-bar audio");
+      return (
+        document.querySelector(".rw-play-main")?.title === "暂停" &&
+        !audio?.paused &&
+        audio.currentTime > 0.08 &&
+        audio.currentTime < audio.duration / 2
+      );
+    });
+    await p.locator(".rw-play-main").click();
+    await p.locator('.rw-play-main[title="继续播放"]').waitFor();
+    const stop = n === 3 || n === 4 ? right : left;
+    if ((n === 2 || n === 4) && dir === "下一步") {
+      assert.deepEqual(await seek(0), stop);
+      assert.deepEqual(await seek(0.04), stop);
+      assert.equal(await p.locator("[data-camera-moving]").count(), 0);
+    }
+    assert.deepEqual(await seek(0.98), stop);
+    assert.equal(
+      await p.locator(".rw-stage [data-step-object]:visible").count(),
+      [2, 4, 5, 6, 6][n - 1],
+    );
+  };
+  await phase(1);
+  for (const n of [2, 3, 4, 5]) await phase(n, "下一步");
+  for (const n of [4, 3, 2, 1]) await phase(n, "上一步");
+  await p.context().close();
+  console.log(
+    "Passed single stop per figure, staged ink, hold, revisit, and rewind at",
+    zoom,
+  );
+}
+
+async function motion(browser, mobile) {
+  const p = await openBoard(browser, mobile, [regions[3]]);
+  p.setDefaultTimeout(12000);
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  const point = (x, y, label = "") => ({ type: "point", x, y, label });
+  const segment = (a, b) => ({ type: "segment", parents: [a, b] });
+  const nodes = [
+    point(0, 0, "O"),
+    point(4, 0, "A"),
+    segment(1, 2),
+    { type: "rotation", parents: [3, 1], angle: 90 },
+    { type: "rotation", parents: [2, 1], angle: 90, label: "A′" },
+    point(11, -1),
+    point(11, 4),
+    { type: "line", parents: [6, 7] },
+    point(7, 0),
+    point(10, 0),
+    point(8, 3),
+    segment(9, 10),
+    segment(10, 11),
+    segment(11, 9),
+    ...[12, 13, 14].map((id) => ({ type: "reflection", parents: [id, 8] })),
+  ].map((n, i) => ({
+    ...n,
+    id: "g" + (i + 1),
+    parents: (n.parents ?? []).map((j) => "g" + j),
+  }));
+  const step = (caption, ...ids) => ({
+    caption,
+    focus: ids.map((id) => "g" + id),
+    durationMs: 4000,
+  });
+  const reply = {
+    type: "lesson",
+    geometry: {
+      graph: { version: 1, nodes },
+      x: 55,
+      y: 120,
+      width: mobile ? 520 : 900,
+    },
+    draw: [[], [], [], []],
+    steps: [
+      step("先画线段 OA。", 1, 2, 3),
+      step("绕 O 逆时针旋转九十度，长度不变。", 4, 5),
+      step("再看三角形和对称轴。", 6, 7, 8, 9, 10, 11, 12, 13, 14),
+      step("把三条边一起沿轴翻折。", 15, 16, 17),
+    ],
+  };
+  await setup(p, reply);
+  await submit(p);
+  const stage = p.locator(".rw-stage");
+  const phase = async (n) => {
+    if (n > 1) await p.locator('.rw-transport [title="下一步"]').click();
+    await p.locator('.rw-stage[data-phase="' + n + '"]').waitFor();
+    await p.waitForFunction(() => {
+      const audio = document.querySelector(".rewire-bar audio");
+      return (
+        document.querySelector(".rw-play-main")?.title === "暂停" &&
+        !audio.paused &&
+        audio.currentTime > 0.12
+      );
+    });
+    await p.locator(".rw-play-main").click();
+    await p.locator('.rw-play-main[title="继续播放"]').waitFor();
+  };
+  const seek = async (fraction) => {
+    await p.locator(".rw-playback input:enabled").evaluate((el, f) => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      ).set.call(el, Number(el.max) * f);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }, fraction);
+  };
+  const line = (id) =>
+    stage.locator("g[data-node=g" + id + "] line").evaluate((el) => {
+      if (el.hasAttribute("stroke-dashoffset"))
+        throw Error("Incomplete moving edge");
+      return ["x1", "y1", "x2", "y2"].map((key) =>
+        Number(el.getAttribute(key)),
+      );
+    });
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 0.001, a + " != " + b);
+  await phase(1);
+  await seek(1);
+  assert.equal(await stage.locator("[data-node=g4]").count(), 0);
+  const base = await line(3);
+  const [ox, oy, ax] = base;
+  await phase(2);
+  await seek(0.5);
+  const mid = await line(4);
+  near(mid[2] - ox, (ax - ox) / Math.SQRT2);
+  near(oy - mid[3], mid[2] - ox);
+  assert.deepEqual(await line(3), base);
+  assert.equal(await stage.locator("[data-rotation-guide]").count(), 1);
+  const tip = stage.locator("g[data-node=g5] circle");
+  near(Number(await tip.getAttribute("cx")), mid[2]);
+  near(Number(await tip.getAttribute("cy")), mid[3]);
+  await snap(p, mobile ? "turn-phone" : "turn");
+  await seek(1);
+  const finish = await line(4);
+  near(finish[2], ox);
+  near(finish[3], oy - (ax - ox));
+  assert.equal(await stage.locator("[data-rotation-guide]").count(), 0);
+  await seek(0.5);
+  assert.deepEqual(await line(4), mid);
+  await p.emulateMedia({ reducedMotion: "reduce" });
+  await seek(0.25);
+  assert.deepEqual(await line(4), finish);
+  await p.emulateMedia({ reducedMotion: "no-preference" });
+  await phase(3);
+  await seek(1);
+  const axis = (await line(8))[0];
+  await phase(4);
+  for (const t of [0.25, 0.5, 0.75, 1]) {
+    await seek(t);
+    for (const id of [12, 13, 14]) {
+      const source = await line(id);
+      const folded = await line(id + 3);
+      for (const j of [0, 2]) {
+        near(folded[j], axis + (source[j] - axis) * Math.cos(Math.PI * t));
+        near(folded[j + 1], source[j + 1]);
+      }
+    }
+    if (t === 0.75) await snap(p, mobile ? "fold-phone" : "fold");
+  }
+  await p.keyboard.press("Escape");
+  await stage.waitFor({ state: "hidden" });
+  const saved = (await readScene(p)).find(
+    (el) => el.customData?.rewireGeometry,
+  );
+  assert.equal(saved.customData.rewireGeometry.nodes[3].angle, 90);
+  assert.ok(!JSON.stringify(saved.customData).includes("foldProgress"));
+  if (!mobile) {
+    await p.keyboard.press("Control+a");
+    await p.locator(".rw-geometry").click();
+    await p
+      .locator(".rw-geo-tools")
+      .getByRole("button", { name: "作图过程", exact: true })
+      .click();
+    const scrub = (index) =>
+      p.getByRole("slider", { name: "作图进度" }).evaluate((input, value) => {
+        Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          "value",
+        ).set.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }, index);
+    const preview = p.locator(".rw-geo-ink");
+    await scrub(3.5);
+    near(
+      Number(await preview.locator("g[data-node=g4] line").getAttribute("x2")),
+      mid[2],
+    );
+    near(
+      Number(
+        await preview.locator("g[data-node=g5] circle").getAttribute("cy"),
+      ),
+      mid[3],
+    );
+    await scrub(13.5);
+    for (const id of [15, 16, 17]) {
+      near(
+        Number(
+          await preview
+            .locator("g[data-node=g" + id + "] line")
+            .getAttribute("x1"),
+        ),
+        axis,
+      );
+    }
+    await p.getByRole("button", { name: "退出回放" }).click();
+  }
+  assert.deepEqual(errors, []);
+  await p.context().close();
+  console.log(
+    "Passed rotation, linked point, rewind, reduced motion, synchronized triangle fold and intact graph",
+    mobile ? "mobile" : "desktop",
+  );
+}
+
 async function plain(browser) {
   const p = await openBoard(browser, false, seed);
   const pieces = ["先读第一行。", "最后的答案是十二。"];
@@ -1220,6 +1915,14 @@ async function extend(browser) {
       ["direct-touch", direct, true],
       ["on-demand", onDemand, false],
       ["auto", run, false],
+      ["captions", subtitles, false],
+      ["camera", camera, false],
+      ["camera-mobile", camera, true],
+      ["figures", figures, false],
+      ["figures-mobile", figures, true],
+      ["captions-mobile", subtitles, true],
+      ["motion", motion, false],
+      ["motion-mobile", motion, true],
       ["plain", plain, false],
       ["overflow", overflow, false],
       ["compact", overflow, true],

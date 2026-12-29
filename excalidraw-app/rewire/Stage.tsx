@@ -9,6 +9,7 @@ import {
 import { arrayToMap } from "@excalidraw/common";
 import { getCommonBounds } from "@excalidraw/element";
 import { exportScene } from "@excalidraw/excalidraw";
+import { useExcalidrawAppState } from "@excalidraw/excalidraw/components/App.context";
 
 import type { NonDeletedExcalidrawElement } from "@excalidraw/element/types";
 
@@ -17,6 +18,14 @@ import { getContent } from "./embed";
 import { aperture, clipStyle } from "./embedGeometry";
 import { diagram, planGraph } from "./geometry/model";
 import { constructions } from "./geometry/insert";
+import {
+  cameraPath,
+  planCameras,
+  revealStep,
+  stepTargets,
+} from "./replayCamera";
+
+import type { Camera } from "./replayCamera";
 import type { Plane } from "./geometry/insert";
 
 import type { Graph } from "./geometry/chord-geometry.mjs";
@@ -37,29 +46,38 @@ const Original = memo(
   ({
     items,
     take,
+    camera,
     ready,
   }: {
     items: Elements;
     take: Take;
+    camera: Camera;
     ready: (ok: boolean) => void;
   }) => {
     const host = useRef<HTMLDivElement>(null);
     useEffect(() => {
-      let alive = true;
       if (!items.length) {
         ready(true);
         return;
       }
-      const [l, t, r, b] = box(items);
+      // Export the region at display resolution, not a miniature of the
+      // infinite board. Overscan leaves some context during small pans.
+      let alive = true;
+      const width = Math.ceil((camera.width * 1.2) / camera.zoom);
+      const height = Math.ceil((camera.height * 1.2) / camera.zoom);
+      const x = Math.floor(camera.x - width / 2);
+      const y = Math.floor(camera.y - height / 2);
       void exportScene({
         type: "canvas",
         data: { elements: items, files: take.files },
         config: {
-          padding: 4,
-          widthOrHeight: Math.min(
-            2900,
-            Math.ceil(Math.max(r - l, b - t) * 2 + 8),
-          ),
+          x,
+          y,
+          width,
+          height,
+          fit: "none",
+          padding: 0,
+          scale: Math.min(camera.zoom * 1.6, 2900 / Math.max(width, height)),
           canvasBackgroundColor: take.before.background,
         },
       })
@@ -67,6 +85,13 @@ const Original = memo(
           if (!alive || !host.current) {
             return;
           }
+          // All patches are positioned in the original scene coordinates.
+          Object.assign(host.current.style, {
+            left: `${x}px`,
+            top: `${y}px`,
+            width: `${width}px`,
+            height: `${height}px`,
+          });
           host.current.replaceChildren(pic);
           ready(true);
         })
@@ -78,16 +103,86 @@ const Original = memo(
       return () => {
         alive = false;
       };
-    }, [items, take, ready]);
-    return (
-      <div
-        className="rw-stage-base"
-        ref={host}
-        style={items.length ? place(box(items)) : undefined}
-      />
-    );
+    }, [items, take, camera, ready]);
+    return <div className="rw-stage-base" ref={host} />;
   },
 );
+
+const transform = ({ x, y, zoom }: Camera) =>
+  `scale(${zoom}) translate(${-x}px, ${-y}px)`;
+
+const patchKey = ({ x, y, zoom, width, height }: Camera) =>
+  [x, y, zoom, width, height].join("/");
+
+function useCameraMotion(
+  camera: Camera | undefined,
+  index: number,
+  time: number,
+  duration: number,
+  scrollX: number,
+  scrollY: number,
+) {
+  const paper = useRef<HTMLDivElement>(null);
+  const displayed = useRef<{ index: number; view?: Camera } | null>(null);
+  // A skip during motion starts at what the viewer can actually see. Keep
+  // the same path when pausing, scrubbing or changing the playback rate.
+  const path = useMemo(() => {
+    const last = displayed.current;
+    const win = paper.current?.ownerDocument.defaultView;
+    if (
+      !camera ||
+      !win ||
+      win.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    // Begin at the actual editor viewport, including on manual replay.
+    // A resize or user zoom changes the viewport without animating the scale.
+    const from = last?.view ?? {
+      ...camera,
+      x: camera.width / (2 * camera.zoom) - scrollX,
+      y: camera.height / (2 * camera.zoom) - scrollY,
+    };
+    if (
+      (last?.view && last.index === index) ||
+      from.width !== camera.width ||
+      from.height !== camera.height ||
+      from.zoom !== camera.zoom ||
+      patchKey(from) === patchKey(camera)
+    ) {
+      return;
+    }
+    return cameraPath(from, camera);
+  }, [index, camera, scrollX, scrollY]);
+
+  const seconds = path ? Math.min(path.seconds, duration * 0.46) : 0;
+  const position = seconds ? Math.min(1, time / seconds) : 0;
+  const view = path ? path.at(position) : camera;
+  useLayoutEffect(() => {
+    displayed.current = { index, view };
+  }, [index, view]);
+
+  // Give blank areas a few stationary reference points during the drag.
+  // They stay in board coordinates, and leave no marks in the saved take.
+  let dots;
+  const longMove = path && path.distance > 0.6;
+  if (longMove && view && position > 0 && position < 1) {
+    const spacing = Math.max(32, Math.min(view.width, view.height) / 13);
+    const x = (path.from.x - view.x) * view.zoom;
+    const y = (path.from.y - view.y) * view.zoom;
+    dots = {
+      opacity: 0.32 * Math.sin(Math.PI * position) ** 2,
+      backgroundSize: `${spacing}px ${spacing}px`,
+      backgroundPosition: `calc(50% + ${x}px) calc(50% + ${y}px)`,
+    };
+  }
+  // For long pans the destination is off-screen until near the end.
+  const delay =
+    longMove && duration
+      ? (Math.min(0.9, 1 - 0.4 / path.distance) * seconds) / duration
+      : 0;
+  return { paper, view, path, dots, delay };
+}
 
 function Ink({
   el,
@@ -142,7 +237,9 @@ function Ink({
         if (characters != null) {
           let i = 0;
           while (i < chars.length && remaining > 0) {
-            if (chars[i++].trim()) remaining--;
+            if (chars[i++].trim()) {
+              remaining--;
+            }
           }
           line.textContent = chars.slice(0, i).join("");
           return;
@@ -187,6 +284,7 @@ function Construction({
   steps,
   index,
   fraction,
+  motionFraction,
 }: {
   el: { type: string };
   plane: Plane;
@@ -195,6 +293,7 @@ function Construction({
   steps: Step[];
   index: number;
   fraction: number;
+  motionFraction: number;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const { view, unit, x, y, angle } = plane;
@@ -203,17 +302,25 @@ function Construction({
     () => planGraph(graph, prior, steps, native ? view : undefined)(index),
     [graph, prior, steps, index, native, view],
   );
+  // Ink finishes slightly early. A turn should instead be at half its
+  // angle at the midpoint of the speech step, including when scrubbing.
+  const position = frame.moving ? motionFraction : fraction;
   useLayoutEffect(() => {
     const root = host.current!;
+    const reduced = root.ownerDocument.defaultView?.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
     const drawing = diagram(root.ownerDocument, frame.graph, view, {
-      parts: frame.progress(fraction),
+      ...frame.sample(position, reduced),
       infinite: native,
       focus: steps[index].focus,
-      helpers: index < steps.length - 1 || fraction < 1,
+      helpers: index < steps.length - 1 || position < 1,
     });
-    if (native) drawing.setAttribute("overflow", "visible");
+    if (native) {
+      drawing.setAttribute("overflow", "visible");
+    }
     root.replaceChildren(drawing);
-  }, [frame, index, fraction, steps, view, native]);
+  }, [frame, index, position, steps, view, native]);
   return (
     <div
       className="rw-ink rw-construction"
@@ -235,77 +342,66 @@ export function Stage({
   id,
   steps,
   index,
-  fraction,
+  time,
+  duration,
+  fraction: progress,
   ready,
 }: {
   take: Take;
   id: string;
   steps: Step[];
   index: number;
+  time: number;
+  duration: number;
   fraction: number;
   ready: (ok: boolean) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
-  const [scale, resize] = useState(0);
-  const { original, newItems, bounds, geometry, initial, final } =
+  const { zoom, scrollX, scrollY } = useExcalidrawAppState();
+  const [size, resize] = useState({ width: 0, height: 0 });
+  const { original, newItems, geometry, prior, initial, final } =
     useMemo(() => {
       const after = take.after.elements;
       const before = take.before.elements;
       const initial = arrayToMap(before);
       const final = arrayToMap(after);
-      const geo = constructions(after).find(
+      const geometry = constructions(after).find(
         (c) => c.anchor.customData?.rewireTurn === id,
       );
       const previous =
-        geo &&
+        geometry &&
         constructions(before).find(
           (c) =>
             c.anchor.id ===
-            (geo.anchor.customData?.rewirePrior ?? geo.anchor.id),
+            (geometry.anchor.customData?.rewirePrior ?? geometry.anchor.id),
         );
-      const geometry = geo
-        ? {
-            plane: geo.plane,
-            graph: geo.graph,
-            prior: previous?.graph,
-            el: geo.anchor,
-          }
-        : null;
       const original = before.filter((e) => !previous?.members.includes(e));
       const newItems = after.filter(
         (el) =>
           el.customData?.rewireTurn === id &&
-          !geo?.members.includes(el) &&
+          !geometry?.members.includes(el) &&
           !initial.has(el.id) &&
           el.type !== "image" &&
           el.type !== "embeddable",
       );
-      const a = box(before);
-      const b = box(after);
-      const bounds = [
-        Math.min(a[0], b[0]),
-        Math.min(a[1], b[1]),
-        Math.max(a[2], b[2]),
-        Math.max(a[3], b[3]),
-      ];
-      return { original, newItems, bounds, geometry, initial, final };
+      return {
+        original,
+        newItems,
+        geometry,
+        prior: previous?.graph,
+        initial,
+        final,
+      };
     }, [take, id]);
-  const [l, t, r, b] = bounds;
   useLayoutEffect(() => {
     const target = host.current!;
     const win = target.ownerDocument.defaultView!;
     const observer = new win.ResizeObserver(() => {
-      resize(
-        Math.min(
-          2.25,
-          (target.clientWidth - 24) / (r - l + 32),
-          (target.clientHeight - 30) / (b - t + 32),
-        ),
-      );
+      resize({ width: target.clientWidth, height: target.clientHeight });
     });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [l, t, r, b]);
+  }, []);
   // A plain multiline reply is a single editable text element. When its
   // caption chunks are the actual text, reveal only the part being read.
   const counts = useMemo(() => {
@@ -315,25 +411,44 @@ export function Stage({
       single.type !== "text" ||
       single.customData?.rewireStep != null ||
       steps.length < 2
-    )
+    ) {
       return null;
+    }
     const compact = (s: string) => s.replace(/\s/g, "");
     const segments = steps.map((s) => compact(s.caption));
     return segments.join("") === compact(single.text)
       ? segments.map((s) => Array.from(s).length)
       : null;
   }, [steps, newItems]);
-  const current = steps[index];
-  const focus = current?.focus ?? [];
-  const reveals = (el: NonDeletedExcalidrawElement) => {
-    const assigned = el.customData?.rewireStep;
-    if (Number.isInteger(assigned)) {
-      return assigned as number;
-    }
-    const first = steps.findIndex((s) => s.focus?.includes(el.id));
-    return first >= 0 ? first : steps.length - 1;
+  const targets = useMemo(
+    () => stepTargets(take, id, steps, newItems, counts, geometry, prior),
+    [take, id, steps, newItems, counts, geometry, prior],
+  );
+  const cameras = useMemo(
+    () =>
+      size.width && size.height ? planCameras(targets, size, zoom.value) : [],
+    [targets, size, zoom.value],
+  );
+  const camera = cameras[index];
+  const { paper, view, path, dots, delay } = useCameraMotion(
+    camera,
+    index,
+    time,
+    duration,
+    scrollX,
+    scrollY,
+  );
+  // Centre on the actual window, even though the bottom is clipped to
+  // keep the caption and transport controls clear.
+  const paperStyle = view && {
+    transform: transform(view),
+    top: size.height / 2,
   };
-  const group = newItems.filter((el) => reveals(el) === index);
+  // Start drawing as the destination comes into view, preserving the
+  // end of the reveal and the existing speech/subtitle timeline.
+  const fraction = bound((progress - delay) / (1 - delay));
+  const focus = steps[index]?.focus ?? [];
+  const group = newItems.filter((el) => revealStep(el, steps) === index);
   const embeds = [...final.values()].map((el) => {
     const changed = el.customData?.rewireEmbedTurn === id;
     const step = changed
@@ -376,30 +491,46 @@ export function Stage({
   return (
     <div
       className="rw-stage"
+      ref={host}
       data-phase={index + 1}
       style={{ background: take.before.background }}
       aria-label="本轮作图过程"
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
     >
-      <div ref={host} className="rw-stage-area">
+      <div className="rw-stage-area">
         <div
           className="rw-stage-paper"
+          ref={paper}
           inert
-          style={{
-            transform: `scale(${Math.max(0.00001, scale)}) translate(${
-              -(l + r) / 2
-            }px,${-(t + b) / 2}px)`,
-          }}
+          data-camera-zoom={view?.zoom}
+          data-camera-moving={path && view !== camera ? true : undefined}
+          style={paperStyle ?? { visibility: "hidden" }}
         >
-          <Original items={original} take={take} ready={ready} />
+          {[path?.corridor, path?.from, camera].map((patch) =>
+            patch ? (
+              <Original
+                key={patchKey(patch)}
+                items={original}
+                take={take}
+                camera={patch}
+                ready={ready}
+              />
+            ) : null,
+          )}
           {embeds}
           {geometry && steps.length > 0 && (
             <Construction
-              {...geometry}
+              el={geometry.anchor}
+              graph={geometry.graph}
+              prior={prior}
+              plane={geometry.plane}
               index={index}
               steps={steps}
               fraction={fraction}
+              motionFraction={
+                duration ? bound((time / duration - delay) / (1 - delay)) : 0
+              }
             />
           )}
           {newItems.map((el) => {
@@ -416,7 +547,7 @@ export function Stage({
                 />
               );
             }
-            const phase = reveals(el);
+            const phase = revealStep(el, steps);
             const f =
               phase < index
                 ? 1
@@ -427,7 +558,7 @@ export function Stage({
           })}
           {focus.map((key) => {
             const el = initial.get(key);
-            if (!el || el.id === geometry?.el.id) {
+            if (!el || el.id === geometry?.anchor.id) {
               return null;
             }
             if (el.type === "line" || el.type === "freedraw") {
@@ -465,6 +596,9 @@ export function Stage({
             );
           })}
         </div>
+        {dots && (
+          <div aria-hidden="true" className="rw-stage-dots" style={dots} />
+        )}
       </div>
     </div>
   );

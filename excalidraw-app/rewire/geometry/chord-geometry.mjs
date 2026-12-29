@@ -333,8 +333,12 @@ function lineInDirection(origin, reference, perpendicular) {
 
 function transformPoint(node, first, second, third) {
   switch (node.type) {
-    case "translation":
-      return point(first.x + (third.x - second.x), first.y + (third.y - second.y));
+    case "translation": {
+      // Only scale this image's displacement. Its defining vector may be
+      // shared by other objects that must stay still during the move.
+      const t = node.translationProgress ?? 1;
+      return point(first.x + t * (third.x - second.x), first.y + t * (third.y - second.y));
+    }
     case "rotation": {
       const radians = (node.angle % 360) * Math.PI / 180;
       const dx = first.x - second.x, dy = first.y - second.y;
@@ -383,6 +387,10 @@ function transformObject(node, [object, reference, end]) {
   }
   const a = transform({x: object.x1, y: object.y1}), b = transform({x: object.x2, y: object.y2});
   const line = a && b ? lineThrough(a, b, object.segment) : null;
+  // Perpendicular edges project to a single point halfway through a fold.
+  // Paint the round cap, but never use a zero-length line in other constructions.
+  if (!line && a && b && object.segment && node.foldProgress === 0.5)
+    return {kind: "polyline", points: [a, b]};
   return line && object.ray ? {...line, ray: true} : line;
 }
 

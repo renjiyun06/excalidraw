@@ -37,10 +37,32 @@ export type Value = {
   extensionFrom?: [number, number] | null;
   baseDirection?: [number, number];
 };
+// Transient evaluation fields and projected shapes never enter a snapshot.
+export type FrameFields = {
+  x?: number;
+  y?: number;
+  angle?: number;
+  factor?: number;
+  translationProgress?: number;
+  foldProgress?: number;
+};
+export type FrameValue =
+  | Value
+  | {
+      kind: "ellipse";
+      x: number;
+      y: number;
+      rx: number;
+      ry: number;
+      ux: number;
+      uy: number;
+    }
+  | { kind: "polyline"; points: { x: number; y: number }[] };
 export class Geometry {
   get nodes(): NodeSpec[];
   load(data: Graph): this;
   evaluate(): Map<string, Value | null>;
+  evaluate(overrides: Map<string, FrameFields>): Map<string, FrameValue | null>;
   add(type: string, parents?: string[], options?: Partial<NodeSpec>): string;
   movePoint(id: string, x: number, y: number): boolean;
   remove(id: string): boolean;

@@ -2,6 +2,7 @@ import {
   useEffect,
   useLayoutEffect,
   useCallback,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -68,6 +69,55 @@ const clock = (seconds: number) =>
     2,
     "0",
   )}`;
+
+// Speech is timed per step. Prefer a pause near an even split, keeping short
+// steps intact and leaving room for two lines on a narrow screen.
+function subtitleCues(caption: string) {
+  const chars = Array.from(caption.trim().replace(/\s+/g, " "));
+  const offsets = [0];
+  for (const char of chars) {
+    offsets.push(offsets[offsets.length - 1] + (char <= "~" ? 0.6 : 1));
+  }
+  const total = offsets[chars.length];
+  const cues = [];
+  let start = 0;
+  const limit = 22;
+  while (start < chars.length) {
+    const left = total - offsets[start];
+    let end = chars.length;
+    if (left > limit) {
+      const target = left / Math.ceil(left / limit);
+      let best = Infinity;
+      for (let i = start + 1; i < chars.length; i++) {
+        const width = offsets[i] - offsets[start];
+        if (width > limit) {
+          break;
+        }
+        // Prefer clauses over cutting a word, but avoid a tiny first or last cue.
+        const pause = /[。！？；.!?]/.test(chars[i - 1])
+          ? 0
+          : /[，、：,;:\s]/.test(chars[i - 1])
+          ? 2
+          : 14;
+        const score =
+          Math.abs(width - target) +
+          pause +
+          (width < 5 || left - width < 5 ? limit : 0) +
+          (/[。，、？！：；,.!?;:）”]/.test(chars[i]) ? limit : 0);
+        if (score < best) {
+          end = i;
+          best = score;
+        }
+      }
+    }
+    cues.push({
+      text: chars.slice(start, end).join("").trim(),
+      until: offsets[end] / total,
+    });
+    start = end;
+  }
+  return cues;
+}
 
 // Request only the authenticated turn and step. The server selects the text.
 async function fetchStep(
@@ -216,10 +266,14 @@ function prepareClips(
         throw new Error("语音格式无效");
       }
       const blob = await res.blob();
-      if (!blob.size) throw new Error("未收到语音");
+      if (!blob.size) {
+        throw new Error("未收到语音");
+      }
       slots[i] = { blob };
     } catch (e) {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        return;
+      }
       slots[i] = { error: speechError(e) };
     } finally {
       running--;
@@ -237,7 +291,9 @@ function prepareClips(
   }
   pump();
   return (i: number) => {
-    if (signal.aborted || !slots[i]) return;
+    if (signal.aborted || !slots[i]) {
+      return;
+    }
     slots[i] = undefined;
     queue.unshift(i);
     publish(slots.slice());
@@ -285,6 +341,7 @@ export function Playback({
   const [phase, setPhase] = useState<Phase>("loading");
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [speechDuration, setSpeechDuration] = useState(0);
   const [error, setError] = useState("");
   const [status, info] = useState("");
   const [attempt, retry] = useState(0);
@@ -343,6 +400,10 @@ export function Playback({
     !candidate.customData.rewireEmbedTurn;
   const target = direct ? undefined : candidate;
   const progress = duration ? Math.min(1, time / duration) : 0;
+  const cues = useMemo(() => subtitleCues(step?.caption ?? ""), [step]);
+  // A drawing may continue after speech ends. Hold the last cue during that tail.
+  const spoken = speechDuration ? time / speechDuration : progress;
+  const cue = cues.find((part) => spoken < part.until) ?? cues.at(-1);
   const fraction = phase === "ended" ? 1 : Math.min(1, progress * 1.08);
   const ready = useCallback(
     (ok: boolean) => setStage(ok ? "ready" : "failed"),
@@ -506,7 +567,9 @@ export function Playback({
       setPhase("error");
       return;
     }
-    if (!silent && !clip) return;
+    if (!silent && !clip) {
+      return;
+    }
     let stopped = false;
     let frame = 0;
     let pos = 0;
@@ -633,6 +696,7 @@ export function Playback({
         clipTime = Number.isFinite(media.duration) ? media.duration : 0;
       }
       total = Math.max(planned, clipTime) || 2.4;
+      setSpeechDuration(clipTime);
       setDuration(total);
       setTime(0);
       if (playOnLoad.current) {
@@ -688,8 +752,11 @@ export function Playback({
       playOnLoad.current = true;
       info("");
       setPhase("loading");
-      if (pack) pack.retryClip(failedIndex >= 0 ? failedIndex : index);
-      else retry((n) => n + 1);
+      if (pack) {
+        pack.retryClip(failedIndex >= 0 ? failedIndex : index);
+      } else {
+        retry((n) => n + 1);
+      }
       return;
     }
     if (phase === "ended" && index > 0) {
@@ -704,10 +771,6 @@ export function Playback({
     }
   };
   const manual = () => {
-    if (choice) {
-      close();
-      return;
-    }
     const board = boardKey();
     if (!board || !target || !audio.current) {
       return;
@@ -724,37 +787,39 @@ export function Playback({
       : playing
       ? "暂停"
       : "继续播放";
-  const label = choice
-    ? "关闭讲解"
-    : direct
+  const label = direct
     ? "直接作图，没有播放内容"
     : !target
     ? "收到画板回复后可播放"
     : selected
     ? "播放所选回复"
     : "播放最近的回复";
+  const autoSwitch = (
+    <button
+      type="button"
+      className="rw-auto"
+      role="switch"
+      aria-checked={automatic}
+      aria-label="自动播放分步讲解"
+      title={
+        automatic
+          ? "分步讲解自动播放，普通回复直接显示"
+          : "分步讲解手动播放，普通回复直接显示"
+      }
+      onClick={toggleAuto}
+    >
+      <span>自动播放</span>
+      <b aria-hidden="true">自动</b>
+      <i aria-hidden="true" />
+    </button>
+  );
+  const message = error || status || preparing;
   return (
     <>
       <audio ref={audio} hidden preload="auto" />
-      {!pending && (
+      {!pending && !choice && (
         <>
-          <button
-            type="button"
-            className="rw-auto"
-            role="switch"
-            aria-checked={automatic}
-            aria-label="自动播放分步讲解"
-            title={
-              automatic
-                ? "分步讲解自动播放，普通回复直接显示"
-                : "分步讲解手动播放，普通回复直接显示"
-            }
-            onClick={toggleAuto}
-          >
-            <span>自动播放</span>
-            <b aria-hidden="true">自动</b>
-            <i aria-hidden="true" />
-          </button>
+          {autoSwitch}
           <button
             type="button"
             className="rw-listen"
@@ -762,11 +827,10 @@ export function Playback({
             aria-label={label}
             title={label}
             disabled={!target}
-            aria-expanded={!!choice}
             onClick={manual}
           >
-            {choice ? CloseIcon : mark("play")}
-            <span>{choice ? "退出" : warming ? "准备中" : "播放"}</span>
+            {mark("play")}
+            <span>{warming ? "准备中" : "播放"}</span>
           </button>
         </>
       )}
@@ -780,6 +844,8 @@ export function Playback({
                 take={take}
                 id={choice.turn}
                 index={index}
+                time={time}
+                duration={duration}
                 fraction={fraction}
                 steps={steps}
                 ready={ready}
@@ -797,54 +863,29 @@ export function Playback({
             aria-label="画板讲解"
             onPointerDown={(e) => e.stopPropagation()}
           >
-            <div className="rw-play-head">
-              <strong>{take ? "作图过程" : "画板讲解"}</strong>
-              {choice.automatic && (
-                <button type="button" className="rw-skip" onClick={close}>
-                  查看结果
-                </button>
-              )}
-              <span>
-                {steps.length
-                  ? `第 ${index + 1} / ${steps.length} 步`
-                  : "读取讲解"}
-              </span>
-              <button type="button" aria-label="关闭播放器" onClick={close}>
-                {CloseIcon}
-              </button>
+            <div className="rw-subtitles" aria-live="polite" aria-atomic="true">
+              <div
+                className="rw-caption"
+                data-notice={!!message || !step || undefined}
+              >
+                <span dir="auto">
+                  {message || cue?.text || "正在读取本轮讲解…"}
+                </span>
+                {error && step && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playOnLoad.current = true;
+                      setError("");
+                      info("");
+                      mute(true);
+                    }}
+                  >
+                    只看画面
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="rw-caption" key={index} aria-live="polite">
-              {error ||
-                status ||
-                preparing ||
-                step?.caption ||
-                "正在读取本轮讲解…"}
-              {error && step && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    playOnLoad.current = true;
-                    setError("");
-                    info("");
-                    mute(true);
-                  }}
-                >
-                  只看画面
-                </button>
-              )}
-            </div>
-            <input
-              aria-label="当前步骤播放进度"
-              type="range"
-              min="0"
-              max={duration || 1}
-              value={time}
-              step="0.05"
-              disabled={!duration}
-              onChange={(e) => {
-                effect.current?.seek(Number(e.target.value));
-              }}
-            />
             <div className="rw-transport">
               <button
                 type="button"
@@ -882,13 +923,33 @@ export function Playback({
               >
                 {mark("forward")}
               </button>
-              <span role="status">
-                {phase === "loading"
-                  ? "准备语音…"
-                  : phase === "error"
-                  ? "点击重试"
-                  : `${clock(time)} / ${clock(duration)}`}
+              <span className="rw-step" title="当前步骤 / 总步数">
+                {steps.length ? `${index + 1} / ${steps.length}` : "…"}
               </span>
+              <div className="rw-timeline">
+                <input
+                  aria-label="当前步骤播放进度"
+                  type="range"
+                  style={{
+                    backgroundSize: `${progress * 100}% 0.25rem, 100% 0.25rem`,
+                  }}
+                  min="0"
+                  max={duration || 1}
+                  value={time}
+                  step="0.05"
+                  disabled={!duration}
+                  onChange={(e) => {
+                    effect.current?.seek(Number(e.target.value));
+                  }}
+                />
+                <span className="rw-time">
+                  {phase === "loading"
+                    ? "准备语音…"
+                    : phase === "error"
+                    ? "点击重试"
+                    : `${clock(time)} / ${clock(duration)}`}
+                </span>
+              </div>
               <button
                 type="button"
                 title="切换播放速度"
@@ -903,6 +964,18 @@ export function Playback({
                 }}
               >
                 {rate}×
+              </button>
+            </div>
+            {autoSwitch}
+            <div className="rw-play-head">
+              <button
+                type="button"
+                aria-label={choice.automatic ? "查看结果" : "关闭播放器"}
+                title={choice.automatic ? "查看结果 (Esc)" : "退出讲解 (Esc)"}
+                onClick={close}
+              >
+                {choice.automatic && <span className="rw-skip">查看结果</span>}
+                {CloseIcon}
               </button>
             </div>
           </section>

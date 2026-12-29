@@ -10,6 +10,8 @@ export function inkBounds(document, steps) {
   }
   for (const v of new Geometry().load(document.geometry).evaluate().values()) {
     if (v?.kind === 'point') add(v.x, v.y);
+    // A transformed segment can extend beyond every explicit point.
+    if (v?.segment) { add(v.x1, v.y1); add(v.x2, v.y2); }
     if (v?.r) { add(v.x - v.r, v.y - v.r); add(v.x + v.r, v.y + v.r); }
   }
   for (const step of steps) for (const m of step.motion ?? []) if ('x' in m) add(m.x, m.y);

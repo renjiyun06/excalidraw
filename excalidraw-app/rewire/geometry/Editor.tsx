@@ -19,6 +19,7 @@ import {
   project,
   home,
   planGraph,
+  replaySteps,
   sample,
   types,
 } from "./model";
@@ -147,10 +148,7 @@ export function GeometryButton({ api, disabled, notice }: Props) {
   const node = graph.nodes.find((n) => n.id === selected);
   const paramSpec = parameters[mode];
   const values = useMemo(() => new Geometry().load(graph).evaluate(), [graph]);
-  const steps = useMemo(
-    () => graph.nodes.map((n) => ({ focus: [n.id] })),
-    [graph],
-  );
+  const steps = useMemo(() => replaySteps(graph), [graph]);
   const frame = Math.min(steps.length - 1, Math.floor(preview ?? 0));
   const position = useRef(0);
   const previewing = preview != null;
@@ -160,6 +158,10 @@ export function GeometryButton({ api, disabled, notice }: Props) {
         ? planGraph(graph, undefined, steps, current?.plane.view)
         : null,
     [graph, steps, previewing, current],
+  );
+  const showFrame = useMemo(
+    () => (plan && frame >= 0 ? plan(frame) : null),
+    [plan, frame],
   );
   const ink = useRef<HTMLDivElement>(null);
   const live = useRef({
@@ -756,8 +758,6 @@ export function GeometryButton({ api, disabled, notice }: Props) {
   useLayoutEffect(() => {
     const host = ink.current;
     if (!host || !current || !enabled) return;
-    const showFrame =
-      plan && preview != null && frame >= 0 ? plan(frame) : null;
     const chosen = [selected, ...parents].filter(Boolean);
     const related =
       mode === "hand" && node?.type === "intersection" && !showFrame && !draft
@@ -766,18 +766,25 @@ export function GeometryButton({ api, disabled, notice }: Props) {
             return parent && !(parent.hidden ?? parent.auxiliary);
           })
         : [];
-    const parts = showFrame
-      ? showFrame.progress((preview ?? 0) - frame)
-      : draft
-      ? undefined
-      : new Map([...chosen, ...related].map((id) => [id, 1]));
+    const drawing = showFrame
+      ? showFrame.sample(
+          (preview ?? 0) - frame,
+          host.ownerDocument.defaultView?.matchMedia(
+            "(prefers-reduced-motion: reduce)",
+          ).matches,
+        )
+      : {
+          parts: draft
+            ? undefined
+            : new Map([...chosen, ...related].map((id) => [id, 1])),
+        };
     const svg = diagram(
       host.ownerDocument,
       draft ?? graph,
       current.plane.view,
       {
         selected: showFrame ? [] : chosen,
-        focus: related,
+        focus: showFrame?.moving ? steps[frame].focus : related,
         coverPoints:
           !showFrame &&
           !draft &&
@@ -786,7 +793,7 @@ export function GeometryButton({ api, disabled, notice }: Props) {
               const value = values.get(id);
               return value && (value.kind !== "point" || !!value.normalFrom);
             })),
-        parts,
+        ...drawing,
         helpers: true,
         infinite: true,
       },
@@ -800,7 +807,8 @@ export function GeometryButton({ api, disabled, notice }: Props) {
     selected,
     graph,
     frame,
-    plan,
+    showFrame,
+    steps,
     preview,
     draft,
     node,
@@ -1043,7 +1051,7 @@ export function GeometryButton({ api, disabled, notice }: Props) {
                     <>
                       <span>
                         {frame + 1} / {steps.length} ·{" "}
-                        {types[graph.nodes[frame]?.type]}
+                        {types[steps[frame]?.type]}
                       </span>
                       <input
                         type="range"

@@ -1,21 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { useExcalidrawSetAppState } from "@excalidraw/excalidraw/components/App.context";
 import { ButtonSeparator } from "@excalidraw/excalidraw/components/ButtonSeparator";
 import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
 import { Island } from "@excalidraw/excalidraw/components/Island";
 import Spinner from "@excalidraw/excalidraw/components/Spinner";
-import DropdownMenu from "@excalidraw/excalidraw/components/dropdownMenu/DropdownMenu";
-import {
-  DeviceDesktopIcon,
-  chevronDownIcon,
-  emptyIcon,
-  tablerCheckIcon,
-} from "@excalidraw/excalidraw/components/icons";
 
 import type { ExcalidrawImperativeAPI as API } from "@excalidraw/excalidraw/types";
 
 import { EmbedLayer } from "./EmbedLayer";
+import { SessionMenu, available, focusCanvas } from "./SessionMenu";
 import { Playback, unlockPlayback } from "./Playback";
 import { VoiceInput } from "./VoiceInput";
 import { uploadVoice } from "./voice";
@@ -39,9 +32,8 @@ const keys = {
   version: "rewire.versions.v1",
   turn: "rewire.pending.v1",
 };
-const available = (s: Session) => s.online && !s.paused && !s.busy;
-const stateLabel = (s: Session) =>
-  !s.online ? "离线" : s.paused ? "已暂停" : s.busy ? "忙碌" : "空闲";
+// The playback-only gateway does not support voice uploads or direct drawing.
+const playbackOnly = import.meta.env.VITE_APP_REWIRE_PLAYBACK_ONLY === "true";
 type Pending = {
   id: string;
   sessionId: string;
@@ -113,212 +105,6 @@ function guardKeys(event: KeyboardEvent) {
   preventWrites(event);
 }
 
-function focusCanvas(source: HTMLElement) {
-  source
-    .closest<HTMLElement>(".excalidraw[tabindex]")
-    ?.focus({ preventScroll: true });
-}
-
-function SessionStatus({ session }: { session: Session }) {
-  const state = !session.online
-    ? "offline"
-    : available(session)
-    ? "idle"
-    : "busy";
-  return (
-    <span className="rw-status">
-      <span className={`rw-dot ${state}`} aria-hidden="true" />
-      <span>{stateLabel(session)}</span>
-    </span>
-  );
-}
-
-function groupSessions(sessions: Session[]) {
-  const hosts = new Map<
-    string,
-    { id: string; name: string; items: Session[] }
-  >();
-  for (const session of sessions) {
-    // Older servers have no node fields. Keep those sessions accessible.
-    const id = session.nodeId ?? "";
-    if (!hosts.has(id)) {
-      hosts.set(id, { id, name: session.nodeName || "其他会话", items: [] });
-    }
-    hosts.get(id)!.items.push(session);
-  }
-  const groups = Array.from(hosts.values());
-  const names = groups.map((group) => group.name);
-  for (const group of groups) {
-    if (names.indexOf(group.name) !== names.lastIndexOf(group.name)) {
-      group.name += ` · ${group.id.slice(-6)}`;
-    }
-  }
-  return groups.sort((a, b) =>
-    a.name.localeCompare(b.name, "zh-CN", { numeric: true }),
-  );
-}
-
-// Reveal the current row once when a group opens, never during status polling.
-function revealSession(list: HTMLDivElement | null) {
-  list?.ownerDocument.defaultView?.requestAnimationFrame(() => {
-    if (!list.isConnected) {
-      return;
-    }
-    const item = list.querySelector("[aria-current]") ?? list.firstElementChild;
-    item?.scrollIntoView({ block: "nearest" });
-  });
-}
-
-function SessionMenu({
-  sessions,
-  selected,
-  onChoose,
-}: {
-  sessions: Session[];
-  selected?: Session;
-  onChoose: (id: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const hosts = groupSessions(sessions);
-  const grouped = hosts.length > 1 || !!hosts[0]?.id;
-  const currentHost = hosts.find((host) => host.id === selected?.nodeId);
-  const description = selected
-    ? [currentHost?.name, selected.name, stateLabel(selected)]
-        .filter(Boolean)
-        .join(" · ")
-    : "";
-  const setAppState = useExcalidrawSetAppState();
-  const control = useRef<HTMLDivElement>(null);
-  const toggle = () => {
-    setExpanded(currentHost?.id ?? (hosts.length === 1 ? hosts[0].id : null));
-    setOpen(!open);
-    setAppState({ openMenu: null, openPopup: null });
-  };
-  const close = () => {
-    const node = control.current;
-    if (node?.contains(node.ownerDocument.activeElement)) {
-      node
-        .querySelector<HTMLButtonElement>(".rw-session")
-        ?.focus({ preventScroll: true });
-    }
-    setOpen(false);
-  };
-  const sessionItem = (session: Session) => {
-    const current = session.id === selected?.id;
-    return (
-      <DropdownMenu.Item
-        key={session.id}
-        type="button"
-        selected={current}
-        aria-current={current || undefined}
-        disabled={!available(session)}
-        icon={current ? tablerCheckIcon : emptyIcon}
-        badge={<SessionStatus session={session} />}
-        title={`${session.name} · ${stateLabel(session)}`}
-        onClickCapture={(event) => {
-          // Keep shortcuts on the canvas after a pointer selection.
-          if (event.detail > 0) {
-            focusCanvas(event.currentTarget);
-          }
-        }}
-        onSelect={() => {
-          if (available(session)) {
-            onChoose(session.id);
-          }
-        }}
-      >
-        {session.name}
-      </DropdownMenu.Item>
-    );
-  };
-  return (
-    <div className="rw-control" ref={control}>
-      <DropdownMenu open={open}>
-        <DropdownMenu.Trigger
-          className="rw-session"
-          data-testid="rewire-session-trigger"
-          aria-label={
-            selected
-              ? `选择 Rewire 会话，当前为 ${description}`
-              : "选择 Rewire 会话"
-          }
-          title={description || "选择 Rewire 会话"}
-          onToggle={toggle}
-          onKeyDown={(event) => {
-            if (["Enter", " ", "ArrowDown"].includes(event.key)) {
-              event.preventDefault();
-              toggle();
-            }
-          }}
-        >
-          <span className="rw-selection">
-            <span className="rw-name">{selected?.name ?? "选择会话"}</span>
-            {currentHost && (
-              <span className="rw-host-name">{currentHost.name}</span>
-            )}
-          </span>
-          {selected && <SessionStatus session={selected} />}
-          {chevronDownIcon}
-        </DropdownMenu.Trigger>
-        <DropdownMenu.Content
-          className="rw-session-menu"
-          align="center"
-          side="top"
-          sideOffset={12}
-          collisionPadding={12}
-          onClickOutside={close}
-          onSelect={close}
-        >
-          {sessions.length === 0 && (
-            <DropdownMenu.Item disabled>暂无会话</DropdownMenu.Item>
-          )}
-          {!grouped
-            ? sessions.map(sessionItem)
-            : hosts.map((host) => {
-                const show = host.id === expanded;
-                const count = host.items.filter(available).length;
-                return (
-                  <div key={host.id} className="rw-host-group">
-                    <DropdownMenu.Item
-                      type="button"
-                      className="rw-host"
-                      icon={DeviceDesktopIcon}
-                      aria-expanded={show}
-                      aria-label={`主机 ${host.name}，共 ${host.items.length} 个会话，${count} 个空闲`}
-                      title={host.name}
-                      badge={
-                        <span className="rw-host-count">
-                          {count}/{host.items.length} 空闲
-                          {chevronDownIcon}
-                        </span>
-                      }
-                      onSelect={(event) => {
-                        event.preventDefault();
-                        setExpanded(show ? null : host.id);
-                      }}
-                    >
-                      {host.name}
-                    </DropdownMenu.Item>
-                    {show && (
-                      <div
-                        ref={revealSession}
-                        role="group"
-                        className="rw-host-sessions"
-                        aria-label={host.name}
-                      >
-                        {host.items.map(sessionItem)}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-        </DropdownMenu.Content>
-      </DropdownMenu>
-    </div>
-  );
-}
-
 export function RewirePanel({
   api,
   onLock,
@@ -338,7 +124,7 @@ export function RewirePanel({
   } | null>(null);
   const [watching, watch] = useState(false);
   const origin = useRef("");
-  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessions, setSessions] = useState<Session[] | null>(null);
   const [chosen, setChosen] = useState("");
   const [pending, setPending] = useState<Pending | null>(null);
   const [phase, setPhase] = useState("");
@@ -350,7 +136,7 @@ export function RewirePanel({
   const [error, setError] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const statusTimer = useRef<number | undefined>(undefined);
-  const selected = sessions.find((s) => s.id === chosen);
+  const selected = sessions?.find((s) => s.id === chosen);
   const announce = useCallback((text: string, failed = false) => {
     setNotice(text);
     setError(failed);
@@ -465,6 +251,19 @@ export function RewirePanel({
       win.clearTimeout(timer);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    // A session can be archived on another client between polls. Never switch
+    // to a namesake or remove a newer selection made in another tab.
+    if (sessions && chosen && !selected && !pending && !offline) {
+      const { win } = runtime.current!;
+      if (read(win, keys.session, "") === chosen) {
+        save(win, keys.session, null);
+      }
+      setChosen("");
+      announce("原会话已归档或移出列表，请重新选择会话");
+    }
+  }, [sessions, chosen, selected, pending, offline, announce]);
 
   useEffect(() => {
     if (!pending && !watching) {
@@ -649,7 +448,9 @@ export function RewirePanel({
         board,
         {
           preview: data.preview,
-          scene: { ...data.scene, directDraw: true },
+          scene: playbackOnly
+            ? data.scene
+            : { ...data.scene, directDraw: true },
           ...(voice && { voiceBytes: voice.wav.length }),
           id: turn.id,
           sessionId: turn.sessionId,
@@ -741,7 +542,7 @@ export function RewirePanel({
             </button>
           ) : (
             <SessionMenu
-              sessions={sessions}
+              sessions={sessions ?? []}
               selected={selected}
               onChoose={(id) => {
                 setChosen(id);
@@ -773,7 +574,7 @@ export function RewirePanel({
                 );
               }}
             />
-            {!pending && !watching && (
+            {!playbackOnly && !pending && !watching && (
               <VoiceInput
                 value={voice}
                 onChange={setVoice}
