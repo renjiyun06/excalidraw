@@ -180,8 +180,15 @@ async function smoke(browser, mobile) {
     try {
       if (url.endsWith("/turns/voice")) {
         turn = req.postDataJSON();
+        assert.match(turn.ticket, /^[a-f0-9]{64}$/);
+        assert.deepEqual(turn.authored, []);
+        assert.equal(turn.instruction, undefined);
+        assert.equal(turn.task, undefined);
         data = Buffer.alloc(0);
-        assert.equal(turn.scene.elements.length, mobile ? 1 : 0);
+        assert.equal(
+          turn.scene.elements.length,
+          (mobile ? 1 : 0) + (state === "presenting" ? 1 : 0),
+        );
         if (mobile) assert.equal(turn.scene.elements[0].id, "figure");
         assert.ok(turn.scene.bounds.every(Number.isFinite));
         assert.match(turn.preview, /^\/9j\//);
@@ -193,6 +200,21 @@ async function smoke(browser, mobile) {
           json: { id: turn.id, status: "running", phase: "uploading" },
         });
       }
+      const plan = {
+        id: "f".repeat(32),
+        playable: true,
+        operation: {
+          type: "lesson",
+          draw: [[{ type: "text", x: 30, y: 160, text: "导航方案" }]],
+          steps: [{ caption: "先看导航方案。", focus: [] }],
+        },
+      };
+      if (url.endsWith(plan.id + "/playback"))
+        return r.fulfill({
+          json: { id: plan.id, steps: plan.operation.steps },
+        });
+      if (url.includes(plan.id + "/speech/"))
+        return r.fulfill({ status: 503, json: { error: "speech-failed" } });
       assert.ok(url.includes(turn.id));
       if (url.includes("/voice/")) {
         const chunk = Buffer.from(req.postDataJSON().data, "base64");
@@ -214,7 +236,9 @@ async function smoke(browser, mobile) {
         return r.fulfill({ json: { id: turn.id, status: "cancelled" } });
       }
       const result =
-        state === "completed"
+        state === "presenting"
+          ? { status: "running", phase: "presenting", presentation: plan }
+          : state === "completed"
           ? {
               status: "completed",
               operation: { type: "addText", text: "收到", x: 60, y: 260 },
@@ -377,6 +401,17 @@ async function smoke(browser, mobile) {
     await p.waitForSelector(".rw-mic[data-mode=idle]");
     await waitForCount(p, mobile ? 2 : 1);
     assert.equal((await readScene(p)).at(-1).text, "收到");
+    // Same submit button and transport. Only the session response decides
+    // whether there is work to release after playback.
+    assert.equal(await p.locator(".rw-task-open,.rw-task-dialog").count(), 0);
+    state = "presenting";
+    await mic.click();
+    await record();
+    await submit(p);
+    await p.getByRole("button", { name: "停止任务" }).click();
+    await mic.waitFor();
+    await p.waitForTimeout(100);
+    assert.equal(cancels, 2);
     assert.deepEqual(issues, []);
     if (failure) throw failure;
     console.log(

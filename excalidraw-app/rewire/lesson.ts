@@ -166,7 +166,7 @@ function nativePiece(p: Piece, turn: string, index?: number) {
       throw bad();
   }
 }
-export function applyDrawing(
+function prepareDrawing(
   api: API,
   doc: Document,
   id: string,
@@ -175,7 +175,7 @@ export function applyDrawing(
   const original = api.getSceneElementsIncludingDeleted();
   const direct = operation.type === "draw";
   if (original.some((el) => el.customData?.rewireTurn === id)) {
-    return direct ? "已完成作图" : "已收到本轮讲解";
+    return null;
   }
   const { geometry } = operation;
   const groups = direct ? [operation.draw] : operation.draw;
@@ -204,9 +204,55 @@ export function applyDrawing(
   if (!geo && !additions.length) {
     throw new Error("回复缺少图形或文字");
   }
-  api.updateScene({
-    elements: [...(geo?.elements ?? original), ...additions],
-    captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-  });
-  return direct ? "已完成作图" : "已收到分步讲解";
+  return [...(geo?.elements ?? original), ...additions];
+}
+
+// Use exactly the same element IDs for the temporary playback and the
+// finished frame. A cancelled presentation never enters the undo history.
+export function stageLesson(
+  api: API,
+  doc: Document,
+  id: string,
+  lesson: Lesson,
+) {
+  const elements = prepareDrawing(api, doc, id, lesson);
+  if (!elements) {
+    throw new Error("该段讲解已经写入画板");
+  }
+  const before = sheet(api);
+  const take: Take = {
+    before,
+    after: {
+      ...before,
+      elements: elements.filter(
+        (e): e is NonDeletedExcalidrawElement => !e.isDeleted,
+      ),
+    },
+    files: api.getFiles(),
+  };
+  return {
+    take,
+    commit() {
+      api.updateScene({
+        elements,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+    },
+  };
+}
+
+export function applyDrawing(
+  api: API,
+  doc: Document,
+  id: string,
+  operation: Lesson | Drawing,
+) {
+  const elements = prepareDrawing(api, doc, id, operation);
+  if (elements) {
+    api.updateScene({
+      elements,
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+  }
+  return operation.type === "draw" ? "已完成作图" : "已收到分步讲解";
 }

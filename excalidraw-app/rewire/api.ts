@@ -20,11 +20,20 @@ export type Session = {
 export type Result = {
   id: string;
   status: string;
-  phase?: "uploading" | "transcribing";
+  phase?:
+    | "uploading"
+    | "transcribing"
+    | "responding"
+    | "presenting"
+    | "executing";
+  completed?: number;
+  presentation?: { id: string; operation: Operation; playable?: boolean };
   operation?: Operation;
   playable?: boolean;
 };
 const labels: Record<string, string> = {
+  "invalid-task": "本轮提交信息无效，请刷新画板后重试",
+  "stale-presentation": "这段讲解已失效，不能继续执行",
   "invalid-voice": "录音无效或上传不完整，请重新录制",
   "transcription-failed": "语音转写失败，请检查录音后重新提交",
   "voice-busy": "语音请求较多，请稍后重试",
@@ -47,6 +56,11 @@ const labels: Record<string, string> = {
 };
 export const explain = (code: string) =>
   labels[code] || "画布请求失败，请稍后重试";
+export class CanvasRequestError extends Error {
+  constructor(readonly code: string) {
+    super(explain(code));
+  }
+}
 export function randomHex(win: Window, size: number) {
   return Array.from(win.crypto.getRandomValues(new Uint8Array(size)), (v) =>
     v.toString(16).padStart(2, "0"),
@@ -77,7 +91,7 @@ export async function request<T>(
       throw new Error(explain("disconnected"));
     });
     if (!response.ok) {
-      throw new Error(explain(value.error));
+      throw new CanvasRequestError(value.error);
     }
     return value as T;
   } finally {

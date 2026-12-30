@@ -31,6 +31,7 @@ type Choice = {
   element: string;
   board: string;
   automatic?: boolean;
+  sync?: Arrival["sync"];
 };
 type Phase = "loading" | "playing" | "paused" | "ended" | "error";
 
@@ -231,7 +232,13 @@ const primer =
   "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==";
 const rates = [1, 1.25, 1.5, 2, 0.75];
 
-type Arrival = { board: string; turn: string; take: Take; auto: boolean };
+export type Arrival = {
+  board: string;
+  turn: string;
+  take: Take;
+  auto: boolean;
+  sync?: { played: () => void; stop: () => void };
+};
 type Clip =
   | { blob: Blob; error?: never }
   | { error: string; blob?: never }
@@ -358,6 +365,7 @@ export function Playback({
     data: Promise<Package>;
   } | null>(null);
   const lastAuto = useRef("");
+  const watched = useRef<number[]>([]);
   const steps = pack?.steps ?? [];
   const step = steps[index];
   const [clips, setClips] = useState<Clip[]>([]);
@@ -456,7 +464,8 @@ export function Playback({
   }
   function open(c: Choice, frozen?: Take) {
     info("");
-    playOnLoad.current = true;
+    watched.current = [];
+    playOnLoad.current = !c.sync || !!c.automatic;
     setStage("paint");
     setTake(frozen);
     loaded(null);
@@ -465,7 +474,7 @@ export function Playback({
     move(0);
     setTime(0);
     setDuration(0);
-    setPhase("loading");
+    setPhase(playOnLoad.current ? "loading" : "paused");
     choose(c);
   }
   const close = useCallback(() => {
@@ -477,8 +486,12 @@ export function Playback({
     loaded(null);
     setTake(undefined);
   }, []);
+  const dismiss = useCallback(() => {
+    choice?.sync?.stop();
+    close();
+  }, [choice, close]);
   useLayoutEffect(() => {
-    if (pending) {
+    if ((pending || choice?.sync) && !fresh?.sync) {
       close();
       return;
     }
@@ -491,13 +504,14 @@ export function Playback({
       turn: fresh.turn,
       element: "",
       automatic: fresh.auto,
+      sync: fresh.sync,
     };
-    if (fresh.auto) {
+    if (fresh.auto || fresh.sync) {
       open(c, fresh.take);
     } else {
       void preload(c, fresh.take).catch(() => {});
     }
-  }, [fresh, pending, close]);
+  }, [fresh, pending, choice?.sync, close]);
   useEffect(
     () => () => {
       prepared.current?.task.abort();
@@ -513,12 +527,12 @@ export function Playback({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        close();
+        dismiss();
       }
     };
     doc.addEventListener("keydown", esc, true);
     return () => doc.removeEventListener("keydown", esc, true);
-  }, [choice, container, close]);
+  }, [choice, container, dismiss]);
   useLayoutEffect(() => {
     onView(!!choice && !!take);
   }, [choice, take, onView]);
@@ -547,11 +561,11 @@ export function Playback({
       live = false;
     };
   }, [choice, attempt, fresh]);
-  function jump(i: number) {
-    playOnLoad.current = true;
+  function jump(i: number, play = true) {
+    playOnLoad.current = play;
     setError("");
     info("");
-    setPhase("loading");
+    setPhase(play ? "loading" : "paused");
     setTime(0);
     setDuration(0);
     move(i);
@@ -560,6 +574,11 @@ export function Playback({
     const media = audio.current;
     const win = media?.ownerDocument.defaultView;
     if (!choice || !media || !win || !step || (take && stage === "paint")) {
+      return;
+    }
+    if (choice.sync && (!take || stage === "failed")) {
+      setError("画面加载失败，任务已暂停");
+      setPhase("error");
       return;
     }
     if (clipError) {
@@ -586,7 +605,7 @@ export function Playback({
       run = false;
       if (index < steps.length - 1) {
         jump(index + 1);
-      } else if (choice.automatic && take) {
+      } else if (!choice.sync && choice.automatic && take) {
         close();
       } else {
         setPhase("ended");
@@ -594,6 +613,10 @@ export function Playback({
     };
     const tick = (now: number) => {
       if (stopped || !run) {
+        return;
+      }
+      if (choice.sync && win.document.hidden) {
+        pause();
         return;
       }
       if (!silent && pos < clipTime && !media.ended) {
@@ -608,7 +631,13 @@ export function Playback({
       }
       last = now;
       setTime(pos);
-      if (pos >= total && (silent || media.ended || pos >= clipTime)) {
+      if (choice.sync) {
+        watched.current[index] = Math.max(watched.current[index] ?? 0, pos);
+      }
+      if (
+        pos >= total &&
+        (choice.sync ? media.ended : silent || media.ended || pos >= clipTime)
+      ) {
         end();
         return;
       }
@@ -621,8 +650,20 @@ export function Playback({
       media.pause();
       setPhase("paused");
     };
+    const offline = () => {
+      pause();
+      info("网络已断开，恢复后请继续播放");
+    };
     const start = () => {
       if (stopped || run) {
+        return;
+      }
+      if (choice.sync && !win.navigator.onLine) {
+        offline();
+        return;
+      }
+      if (choice.sync && win.document.hidden) {
+        pause();
         return;
       }
       playOnLoad.current = true;
@@ -669,6 +710,17 @@ export function Playback({
         }
       },
       seek: (t: number) => {
+        // Scrubbing can revisit a watched span, never manufacture an end
+        // event by jumping over unheard speech or the tail of an animation.
+        if (choice.sync) {
+          const limit = watched.current[index] ?? 0;
+          t = Math.min(
+            t,
+            !media.ended && limit >= clipTime
+              ? Math.max(0, clipTime - 0.05)
+              : limit,
+          );
+        }
         pos = t;
         last = win.performance.now();
         setTime(t);
@@ -695,6 +747,11 @@ export function Playback({
       if (!silent) {
         clipTime = Number.isFinite(media.duration) ? media.duration : 0;
       }
+      if (choice.sync && !clipTime) {
+        setError("未能读取语音时长，任务已暂停");
+        setPhase("error");
+        return;
+      }
       total = Math.max(planned, clipTime) || 2.4;
       setSpeechDuration(clipTime);
       setDuration(total);
@@ -705,6 +762,15 @@ export function Playback({
         setPhase("paused");
       }
     };
+    const visibility = () => {
+      if (win.document.hidden) {
+        pause();
+      }
+    };
+    if (choice.sync) {
+      win.document.addEventListener("visibilitychange", visibility);
+      win.addEventListener("offline", offline);
+    }
     if (silent) {
       init();
     } else {
@@ -720,6 +786,8 @@ export function Playback({
     }
     return () => {
       stopped = true;
+      win.document.removeEventListener("visibilitychange", visibility);
+      win.removeEventListener("offline", offline);
       effect.current = null;
       win.cancelAnimationFrame(frame);
       media.onloadedmetadata = media.onerror = null;
@@ -745,8 +813,31 @@ export function Playback({
     close,
     steps.length,
   ]);
+  // Only a live task can issue a receipt. Wait for React's final frame to
+  // paint. Closing, unmounting, loading errors and historical replays never
+  // call played(), even if they display exactly the same lesson.
+  useEffect(() => {
+    const sync = choice?.sync;
+    const win = audio.current?.ownerDocument.defaultView;
+    if (!sync || !win || phase !== "ended" || stage !== "ready" || silent) {
+      return;
+    }
+    let frame = win.requestAnimationFrame(() => {
+      frame = win.requestAnimationFrame(() => {
+        if (!win.document.hidden && win.navigator.onLine) {
+          sync.played();
+          close();
+        }
+      });
+    });
+    return () => win.cancelAnimationFrame(frame);
+  }, [choice, phase, stage, silent, close]);
   const toggle = () => {
     if (phase === "error") {
+      if (choice?.sync && stage === "failed") {
+        open(choice, take);
+        return;
+      }
       setError("");
       mute(false);
       playOnLoad.current = true;
@@ -871,7 +962,7 @@ export function Playback({
                 <span dir="auto">
                   {message || cue?.text || "正在读取本轮讲解…"}
                 </span>
-                {error && step && (
+                {error && step && !choice.sync && (
                   <button
                     type="button"
                     onClick={() => {
@@ -892,7 +983,7 @@ export function Playback({
                 aria-label="上一步"
                 title="上一步"
                 disabled={!index}
-                onClick={() => jump(index - 1)}
+                onClick={() => jump(index - 1, !choice.sync || playing)}
               >
                 {mark("back")}
               </button>
@@ -916,6 +1007,7 @@ export function Playback({
                 aria-label="下一步"
                 title="下一步"
                 disabled={
+                  !!choice.sync ||
                   index + 1 >= steps.length ||
                   (index === 0 && waiting && !error)
                 }
@@ -966,15 +1058,37 @@ export function Playback({
                 {rate}×
               </button>
             </div>
-            {autoSwitch}
+            {choice.sync ? (
+              <span className="rw-waiting" role="status">
+                播完再执行
+              </span>
+            ) : (
+              autoSwitch
+            )}
             <div className="rw-play-head">
               <button
                 type="button"
-                aria-label={choice.automatic ? "查看结果" : "关闭播放器"}
-                title={choice.automatic ? "查看结果 (Esc)" : "退出讲解 (Esc)"}
-                onClick={close}
+                aria-label={
+                  choice.sync
+                    ? "停止任务"
+                    : choice.automatic
+                    ? "查看结果"
+                    : "关闭播放器"
+                }
+                title={
+                  choice.sync
+                    ? "停止任务 (Esc)"
+                    : choice.automatic
+                    ? "查看结果 (Esc)"
+                    : "退出讲解 (Esc)"
+                }
+                onClick={dismiss}
               >
-                {choice.automatic && <span className="rw-skip">查看结果</span>}
+                {(choice.sync || choice.automatic) && (
+                  <span className="rw-skip">
+                    {choice.sync ? "停止任务" : "查看结果"}
+                  </span>
+                )}
                 {CloseIcon}
               </button>
             </div>

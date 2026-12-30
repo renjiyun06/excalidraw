@@ -13,9 +13,9 @@ import { Playback, unlockPlayback } from "./Playback";
 import { VoiceInput } from "./VoiceInput";
 import { uploadVoice } from "./voice";
 import { GeometryButton } from "./geometry/Editor";
-import { sheet, saveTake } from "./lesson";
+import { sheet, saveTake, stageLesson } from "./lesson";
 
-import { explain, randomHex, request } from "./api";
+import { CanvasRequestError, explain, randomHex, request } from "./api";
 import rewireMark from "./rewire-mark.png";
 import { applyReply, signature, snapshot, versions } from "./scene";
 import "./RewirePanel.scss";
@@ -23,7 +23,7 @@ import "./RewirePanel.scss";
 import type { Session, Result } from "./api";
 import type { Voice } from "./voice";
 import type { Versions } from "./scene";
-import type { Take } from "./lesson";
+import type { Arrival } from "./Playback";
 
 const keys = {
   board: "rewire.board.v1",
@@ -41,7 +41,27 @@ type Pending = {
   signature: string;
   started: number;
   owner?: string;
+  // Set only after the session responds with a plan that needs a receipt.
+  task?: boolean;
+  played?: string;
 };
+// The shared pending record lets other tabs observe/cancel. Only the
+// submitting tab keeps the receipt ticket, including across a reload.
+function taskTicket(win: Window, id: string, value?: string) {
+  const key = `rewire.ticket.${id}`;
+  try {
+    if (value === "") {
+      win.sessionStorage.removeItem(key);
+    } else if (value) {
+      win.sessionStorage.setItem(key, value);
+    } else {
+      return win.sessionStorage.getItem(key) ?? "";
+    }
+  } catch {
+    // Private browsing can limit storage. Keep the in-memory copy.
+  }
+  return value ?? "";
+}
 const message = (error: unknown) =>
   error instanceof Error ? error.message : "请求失败，请重试";
 function read<T>(win: Window, key: string, fallback: T): T {
@@ -116,12 +136,11 @@ export function RewirePanel({
   const runtime = useRef<{ win: Window; board: string } | null>(null);
   const active = useRef<Pending | null>(null);
   const [automatic, auto] = useState(true);
-  const [fresh, arrive] = useState<{
-    turn: string;
-    board: string;
-    take: Take;
-    auto: boolean;
-  } | null>(null);
+  const [fresh, arrive] = useState<Arrival | null>(null);
+  const ticket = useRef("");
+  // Only text actually edited in this tab is a candidate for a new request.
+  // Imported scenes, moving labels and opening older replies are context.
+  const authored = useRef(new Map<string, string>());
   const [watching, watch] = useState(false);
   const origin = useRef("");
   const [sessions, setSessions] = useState<Session[] | null>(null);
@@ -151,6 +170,9 @@ export function RewirePanel({
   }, []);
   const lock = useCallback(
     (next: Pending | null) => {
+      if (active.current !== next) {
+        arrive((last) => (last?.sync ? null : last));
+      }
       active.current = next;
       setPending(next);
       onLock(!!next);
@@ -163,6 +185,7 @@ export function RewirePanel({
         return;
       }
       const { win } = runtime.current;
+      ticket.current = taskTicket(win, turn.id, "");
       if (read<Pending | null>(win, keys.turn, null)?.id === turn.id) {
         save(win, keys.turn, null);
       }
@@ -192,8 +215,9 @@ export function RewirePanel({
     setChosen(read(win, keys.session, ""));
     const initial = read<Pending | null>(win, keys.turn, null);
     if (initial && /^[0-9a-f]{32}$/.test(initial.id)) {
+      ticket.current = taskTicket(win, initial.id);
       lock(initial);
-      setPhase("处理中");
+      setPhase(initial.task && !ticket.current ? "请在发起页继续" : "处理中");
     }
     const sync = (e: StorageEvent) => {
       if (e.key === keys.auto) {
@@ -204,12 +228,37 @@ export function RewirePanel({
       }
       const other = read<Pending | null>(win, keys.turn, null);
       if (!other || /^[0-9a-f]{32}$/.test(other.id)) {
+        if (other && other.id === active.current?.id && ticket.current) {
+          return;
+        }
+        if (active.current && ticket.current) {
+          taskTicket(win, active.current.id, "");
+        }
+        ticket.current = "";
         lock(other);
-        setPhase(other ? "处理中" : "");
+        setPhase(other?.task ? "请在发起页继续" : other ? "处理中" : "");
       }
     };
+    const editor = bar.current!.closest(".excalidraw");
+    const rememberInput = (event: Event) => {
+      const target = event.target;
+      if (
+        !event.isTrusted ||
+        !(target instanceof win.HTMLTextAreaElement) ||
+        !target.matches(".excalidraw-wysiwyg") ||
+        !editor?.contains(target)
+      ) {
+        return;
+      }
+      const text = api.getAppState().editingTextElement;
+      if (text && !text.customData?.rewireTurn) {
+        authored.current.set(text.id, target.value);
+      }
+    };
+    win.addEventListener("input", rememberInput, true);
     win.addEventListener("storage", sync);
     return () => {
+      win.removeEventListener("input", rememberInput, true);
       win.removeEventListener("storage", sync);
       win.clearTimeout(statusTimer.current);
       active.current = null;
@@ -282,8 +331,91 @@ export function RewirePanel({
     };
   }, [pending, watching]);
 
+  const cancel = useCallback(() => {
+    const turn = active.current;
+    if (!turn || !runtime.current) {
+      return;
+    }
+    const { win, board } = runtime.current;
+    finish(turn, turn.task ? "已停止任务" : "本轮已取消");
+    void request(win, `turns/${turn.id}/cancel`, board, {}).catch(() => {
+      if (!active.current) {
+        announce("本地已取消，服务端尚未确认", true);
+      }
+    });
+  }, [finish, announce]);
+
   useEffect(() => {
-    if (!pending || phase === "准备中") {
+    if (
+      !pending?.task ||
+      !pending.played ||
+      phase !== "正在同步" ||
+      !ticket.current
+    ) {
+      return;
+    }
+    const { win, board } = runtime.current!;
+    const turn = pending;
+    const marker = pending.played;
+    let stopped = false;
+    const send = async () => {
+      try {
+        const data = await snapshot(
+          api,
+          read<Versions>(win, keys.version, {}),
+          win.document,
+        );
+        if (stopped || active.current !== turn) {
+          return;
+        }
+        if (signature(api) !== turn.signature) {
+          throw new Error("画布已变化，任务暂停");
+        }
+        const receipt = await request<{ id: string; accepted: string }>(
+          win,
+          `turns/${turn.id}/played/${marker}`,
+          board,
+          { ticket: ticket.current, ...data },
+        );
+        if (receipt.id !== turn.id || receipt.accepted !== marker) {
+          throw new Error("未能确认播放进度");
+        }
+        if (!stopped && active.current === turn) {
+          setProgress("正在执行");
+          setPhase("处理中");
+        }
+      } catch (e) {
+        if (!stopped && active.current === turn) {
+          const code = e instanceof CanvasRequestError ? e.code : "";
+          if (
+            [
+              "stale-presentation",
+              "not-found",
+              "cancelled",
+              "expired",
+            ].includes(code)
+          ) {
+            finish(turn, message(e), true);
+            return;
+          }
+          announce(
+            code === "unavailable"
+              ? "讲解已播完，请等原会话空闲后重试同步"
+              : message(e),
+            true,
+          );
+          setPhase("同步中断");
+        }
+      }
+    };
+    void send();
+    return () => {
+      stopped = true;
+    };
+  }, [api, pending, phase, announce, finish]);
+
+  useEffect(() => {
+    if (!pending || phase !== "处理中") {
       return;
     }
     const { win, board } = runtime.current!;
@@ -296,7 +428,8 @@ export function RewirePanel({
       if (!current()) {
         return;
       }
-      if (Date.now() - turn.started > 610000) {
+      // The service times task execution and paused presentations separately.
+      if (!turn.task && Date.now() - turn.started > 610000) {
         void request(win, `turns/${turn.id}/cancel`, board, {}).catch(() => {});
         finish(turn, explain("expired"), true);
         return;
@@ -314,7 +447,86 @@ export function RewirePanel({
           throw new Error("回复编号不匹配");
         }
         if (reply.status === "running") {
-          setProgress(reply.phase === "transcribing" ? "转写中" : "");
+          if (reply.phase === "presenting") {
+            const segment = reply.presentation;
+            if (
+              !segment?.playable ||
+              !/^[a-f0-9]{32}$/.test(segment.id) ||
+              segment.operation.type !== "lesson"
+            ) {
+              throw new Error("未能载入任务讲解");
+            }
+            if (!ticket.current) {
+              setProgress("");
+              setPhase("请在发起页继续");
+              return;
+            }
+            if (!turn.task) {
+              turn.task = true;
+              save(win, keys.turn, turn);
+            }
+            if (turn.played === segment.id) {
+              // The last receipt was lost. Retry that same ID only on demand.
+              setProgress("");
+              setPhase("同步中断");
+              return;
+            }
+            if (signature(api) !== turn.signature) {
+              throw new Error("画布已变化，任务已停止");
+            }
+            const preview = stageLesson(
+              api,
+              win.document,
+              segment.id,
+              segment.operation,
+            );
+            if (turn.owner === origin.current) {
+              setVoice(null);
+              authored.current.clear();
+            }
+            setProgress("");
+            setPhase("讲解中");
+            arrive({
+              board,
+              turn: segment.id,
+              take: preview.take,
+              auto:
+                turn.owner === origin.current &&
+                read<boolean>(win, keys.auto, true) !== false,
+              sync: {
+                stop: cancel,
+                played: () => {
+                  if (active.current !== turn || turn.played === segment.id) {
+                    return;
+                  }
+                  try {
+                    if (signature(api) !== turn.signature) {
+                      throw new Error("画布已变化，任务已停止");
+                    }
+                    preview.commit();
+                    saveTake(api, board, segment.id, preview.take.before);
+                    turn.signature = signature(api);
+                    turn.played = segment.id;
+                    turn.started = Date.now();
+                    save(win, keys.turn, turn);
+                    arrive(null);
+                    setPhase("正在同步");
+                  } catch (e) {
+                    cancel();
+                    announce(message(e), true);
+                  }
+                },
+              },
+            });
+            return;
+          }
+          setProgress(
+            reply.phase === "transcribing"
+              ? "转写中"
+              : reply.phase === "executing"
+              ? "正在执行"
+              : "",
+          );
           failures = 0;
           timer = win.setTimeout(poll, 1400);
           return;
@@ -325,6 +537,7 @@ export function RewirePanel({
         }
         if (turn.owner === origin.current) {
           setVoice(null);
+          authored.current.clear();
         }
         if (signature(api) !== turn.signature) {
           finish(turn, "画布已变化，未写入旧回复", true);
@@ -385,7 +598,7 @@ export function RewirePanel({
       stopped = true;
       win.clearTimeout(timer);
     };
-  }, [api, pending, phase, finish, announce]);
+  }, [api, pending, phase, finish, announce, cancel]);
 
   async function submit() {
     if (
@@ -425,6 +638,7 @@ export function RewirePanel({
       signature: signature(api),
       started: Date.now(),
     };
+    ticket.current = taskTicket(win, turn.id, randomHex(win, 32));
     setNotice("");
     lock(turn);
     const isCurrent = () => active.current === turn;
@@ -452,6 +666,16 @@ export function RewirePanel({
             ? data.scene
             : { ...data.scene, directDraw: true },
           ...(voice && { voiceBytes: voice.wav.length }),
+          ticket: ticket.current,
+          authored: api
+            .getSceneElements()
+            .flatMap((el) =>
+              el.type === "text" &&
+              !el.customData?.rewireTurn &&
+              authored.current.get(el.id) === el.originalText
+                ? [el.id]
+                : [],
+            ),
           id: turn.id,
           sessionId: turn.sessionId,
         },
@@ -481,19 +705,6 @@ export function RewirePanel({
       void request(win, `turns/${turn.id}/cancel`, board, {}).catch(() => {});
       finish(turn, message(e), true);
     }
-  }
-  function cancel() {
-    const turn = active.current;
-    if (!turn || !runtime.current) {
-      return;
-    }
-    const { win, board } = runtime.current;
-    finish(turn, "本轮已取消");
-    void request(win, `turns/${turn.id}/cancel`, board, {}).catch(() => {
-      if (!active.current) {
-        announce("本地已取消，服务端尚未确认", true);
-      }
-    });
   }
   const canSubmit = selected && available(selected) && !offline;
   return (
@@ -525,11 +736,20 @@ export function RewirePanel({
           <ButtonSeparator />
           {pending ? (
             <div className="rw-running" role="status">
-              <Spinner />
+              {phase !== "同步中断" && <Spinner />}
               <span className="rw-name" title={pending.name}>
                 {pending.name}
               </span>
               <span>{progress || phase}</span>
+              {phase === "同步中断" && (
+                <button
+                  type="button"
+                  className="rw-retry"
+                  onClick={() => setPhase("正在同步")}
+                >
+                  重试同步
+                </button>
+              )}
             </div>
           ) : offline ? (
             <button
@@ -595,8 +815,8 @@ export function RewirePanel({
                 : capturing
                 ? "请先停止录音"
                 : voice
-                ? "上传录音进行讯飞转写，与当前画布一起提交给所选会话"
-                : "将整张画布和图形数据提交给所选会话"
+                ? "录音经讯飞转写后与画布一起提交。需要实际操作时，先讲方案，播完再执行"
+                : "提交当前画布。需要实际操作时，先讲方案，播完再执行"
             }
           />
         </Island>
