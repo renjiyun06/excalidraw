@@ -70,6 +70,8 @@
       padding-inline: 0.125rem 0.5rem;
       .rw-duration {
         flex: none;
+        font-size: 0.75rem;
+        white-space: nowrap;
       }
     }
 
@@ -199,7 +201,7 @@
   @media (max-width: 450px) {
     max-width: calc(100% - 100px);
     .rw-audio-tools {
-      width: 110px;
+      width: 118px;
     }
     .rw-voice button:not(.rw-mic) {
       min-width: 26px;
@@ -228,7 +230,7 @@
       padding-inline: 2px;
     }
     .rw-audio-tools {
-      width: 90px;
+      width: 106px;
     }
     .rw-voice button:not(.rw-mic) {
       min-width: 30px;
@@ -237,7 +239,7 @@
       display: none;
     }
     .rw-voice .rw-duration {
-      font-size: 0.75rem;
+      font-size: 0.6875rem;
     }
     .rw-audio-tools .rw-auto,
     .rw-audio-tools .rw-listen {

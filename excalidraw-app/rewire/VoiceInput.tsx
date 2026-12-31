@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 
-import { decodeVoice, maxSeconds } from "./voice";
+import {
+  captureVoice,
+  durationLabel,
+  maxSamples,
+  maxSeconds,
+  rate,
+} from "./voice";
+import workletURL from "./voice-worklet.js?url";
 import { createVoiceMeter } from "./voiceMeter";
 import "./VoiceInput.scss";
 
@@ -36,22 +43,36 @@ function icon(name: keyof typeof icons) {
 
 const clock = (value: number) => {
   const seconds = Math.floor(value);
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const minutes = Math.floor(seconds / 60);
+  const prefix =
+    minutes >= 60
+      ? `${Math.floor(minutes / 60)}:${pad(minutes % 60)}`
+      : String(minutes);
+  return `${prefix}:${pad(seconds % 60)}`;
 };
 
 type Capture = {
   stream?: MediaStream;
-  recorder?: MediaRecorder;
+  context?: AudioContext;
+  node?: AudioWorkletNode;
+  stop?: () => void;
   clear?: () => void;
 };
 
 function release(job: Capture) {
   job.clear?.();
   job.clear = undefined;
-  if (job.recorder?.state === "recording") {
-    job.recorder.stop();
+  job.stop = undefined;
+  job.node?.port.close();
+  job.node?.disconnect();
+  job.node = undefined;
+  if (job.context) {
+    void job.context.close().catch(() => {});
+    job.context = undefined;
   }
   job.stream?.getTracks().forEach((t) => t.stop());
+  job.stream = undefined;
 }
 
 export function VoiceInput({
@@ -84,9 +105,7 @@ export function VoiceInput({
       return;
     }
     const win = node.ownerDocument.defaultView!;
-    const url = win.URL.createObjectURL(
-      new win.Blob([draft.wav], { type: "audio/wav" }),
-    );
+    const url = win.URL.createObjectURL(draft.wav);
     node.src = url;
     play(false);
     seek(0);
@@ -136,8 +155,8 @@ export function VoiceInput({
     }
     if (
       !win.navigator.mediaDevices?.getUserMedia ||
-      !win.MediaRecorder ||
-      !win.OfflineAudioContext
+      !win.AudioContext ||
+      !win.AudioWorkletNode
     ) {
       notice("当前浏览器不支持录音，请换用新版浏览器", true);
       return;
@@ -147,26 +166,43 @@ export function VoiceInput({
     setPhase("request");
     onBusy(true);
     notice("");
+    let stoppedBecause = "";
     const hide = () => {
       if (job === current.current && win.document.hidden) {
-        if (job.recorder?.state === "recording") {
-          release(job);
-        } else if (!job.recorder) {
+        if (job.stop) {
+          stoppedBecause = "页面切到后台";
+          job.stop();
+        } else if (!job.node) {
           finish(job);
         }
       }
     };
     let tick = 0;
     let limit = 0;
+    let flushTimeout = 0;
     const monitor = createVoiceMeter(win, () => meter.current);
     job.clear = () => {
       monitor?.close();
       win.clearInterval(tick);
       win.clearTimeout(limit);
+      win.clearTimeout(flushTimeout);
       win.document.removeEventListener("visibilitychange", hide);
     };
     win.document.addEventListener("visibilitychange", hide);
     try {
+      const context = new win.AudioContext({ sampleRate: rate });
+      job.context = context;
+      await context.resume();
+      if (job !== current.current) {
+        return;
+      }
+      await context.audioWorklet.addModule(workletURL);
+      if (job !== current.current) {
+        return;
+      }
+      if (context.sampleRate !== rate) {
+        throw new Error("Unsupported sample rate");
+      }
       const stream = await win.navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
@@ -179,49 +215,82 @@ export function VoiceInput({
         release(job);
         return;
       }
-      const recorder = new win.MediaRecorder(stream);
-      job.recorder = recorder;
-      const parts: Blob[] = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size) {
-          parts.push(e.data);
-        }
-      };
-      recorder.onerror = () => finish(job, "录音中断，请检查麦克风后重试");
-      recorder.onstop = async () => {
-        if (job !== current.current) {
+      const source = context.createMediaStreamSource(stream);
+      const node = new win.AudioWorkletNode(context, "canvas-microphone", {
+        channelCount: 1,
+        channelCountMode: "explicit",
+        processorOptions: { maxSamples },
+      });
+      job.node = node;
+      const buffer = captureVoice(win);
+      const active = () => job === current.current;
+      const interrupted = () => finish(job, "录音中断，请检查麦克风后重试");
+      node.onprocessorerror = interrupted;
+      stream.getAudioTracks().forEach((track) =>
+        track.addEventListener("ended", () => {
+          stoppedBecause = "麦克风已断开";
+          job.stop?.();
+        }),
+      );
+      const began = win.performance.now();
+      node.port.onmessage = async (
+        event: MessageEvent<Int16Array<ArrayBuffer> | null>,
+      ) => {
+        if (!active()) {
           return;
         }
-        release(job);
-        setPhase("decode");
         try {
-          const voice = await decodeVoice(
-            win,
-            new win.Blob(parts, { type: recorder.mimeType }),
-          );
-          if (job === current.current) {
+          if (event.data !== null) {
+            buffer.append(event.data);
+            return;
+          }
+          const elapsedSeconds = (win.performance.now() - began) / 1000;
+          release(job);
+          setPhase("decode");
+          const voice = await buffer.finish(active);
+          if (active()) {
             onChange(voice);
             finish(job);
+            if (stoppedBecause || elapsedSeconds - voice.seconds > 3) {
+              notice(
+                `${stoppedBecause || "录音曾中断"}，实际录到 ${clock(
+                  voice.seconds,
+                )}，请先试听`,
+                true,
+              );
+            } else if (voice.seconds >= maxSeconds - 0.5) {
+              notice(`已录满 ${durationLabel}，请试听后提交`);
+            }
           }
         } catch (e) {
           finish(
             job,
             e instanceof Error && e.name === "Error"
               ? e.message
-              : "未能读取录音，请重新录制",
+              : "未能保存录音，请检查可用空间",
           );
         }
       };
-      recorder.start();
+      job.stop = () => {
+        if (!active() || !job.stop) {
+          return;
+        }
+        job.stop = undefined;
+        setPhase("decode");
+        win.clearInterval(tick);
+        win.clearTimeout(limit);
+        node.port.postMessage("stop");
+        flushTimeout = win.setTimeout(interrupted, 10000);
+      };
+      source.connect(node).connect(context.destination);
       monitor?.connect(stream);
       setElapsed(0);
       setPhase("record");
-      const began = win.performance.now();
       tick = win.setInterval(
         () => setElapsed((win.performance.now() - began) / 1000),
         250,
       );
-      limit = win.setTimeout(() => release(job), maxSeconds * 1000);
+      limit = win.setTimeout(job.stop, maxSeconds * 1000);
     } catch (error) {
       const name = (error as Error).name;
       finish(
@@ -250,7 +319,7 @@ export function VoiceInput({
     const job = current.current;
     if (job) {
       if (recording) {
-        release(job);
+        job.stop?.();
       } else {
         finish(job);
       }
@@ -311,7 +380,11 @@ export function VoiceInput({
                 —
               </span>
             </span>
-            <span className="rw-duration" role="timer" title="最长录制 60 秒">
+            <span
+              className="rw-duration"
+              role="timer"
+              title={`最长录制 ${durationLabel}`}
+            >
               {clock(Math.min(elapsed, maxSeconds))}
               <span> / {clock(maxSeconds)}</span>
             </span>
@@ -360,7 +433,11 @@ export function VoiceInput({
         className={recording ? "rw-mic rw-stop" : "rw-mic"}
         aria-label={label}
         data-mode={mode}
-        title={mode === "idle" ? "语音输入 · 最长 60 秒，提交时上传" : label}
+        title={
+          mode === "idle"
+            ? `语音输入 · 最长 ${durationLabel}，提交时上传`
+            : label
+        }
         onClick={toggle}
       >
         {draft && (

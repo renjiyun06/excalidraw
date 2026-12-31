@@ -11,7 +11,7 @@ import { EmbedLayer } from "./EmbedLayer";
 import { SessionMenu, available, focusCanvas } from "./SessionMenu";
 import { Playback, unlockPlayback } from "./Playback";
 import { VoiceInput } from "./VoiceInput";
-import { uploadVoice } from "./voice";
+import { uploadVoice, voiceBytes } from "./voice";
 import { GeometryButton } from "./geometry/Editor";
 import { sheet, saveTake, stageLesson } from "./lesson";
 
@@ -40,6 +40,7 @@ type Pending = {
   name: string;
   signature: string;
   started: number;
+  hasVoice?: boolean;
   owner?: string;
   // Set only after the session responds with a plan that needs a receipt.
   task?: boolean;
@@ -429,7 +430,12 @@ export function RewirePanel({
         return;
       }
       // The service times task execution and paused presentations separately.
-      if (!turn.task && Date.now() - turn.started > 610000) {
+      // The relay owns the six-hour speech deadline. Leave time for the
+      // following canvas response and keep the shorter non-voice timeout.
+      if (
+        !turn.task &&
+        Date.now() - turn.started > (turn.hasVoice ? 7 * 3600000 : 610000)
+      ) {
         void request(win, `turns/${turn.id}/cancel`, board, {}).catch(() => {});
         finish(turn, explain("expired"), true);
         return;
@@ -528,7 +534,12 @@ export function RewirePanel({
               : "",
           );
           failures = 0;
-          timer = win.setTimeout(poll, 1400);
+          timer = win.setTimeout(
+            poll,
+            reply.phase === "transcribing" && Date.now() - turn.started > 60000
+              ? 5000
+              : 1400,
+          );
           return;
         }
         if (reply.status !== "completed" || !reply.operation) {
@@ -637,6 +648,7 @@ export function RewirePanel({
       name: selected.name,
       signature: signature(api),
       started: Date.now(),
+      hasVoice: !!voice,
     };
     ticket.current = taskTicket(win, turn.id, randomHex(win, 32));
     setNotice("");
@@ -665,7 +677,7 @@ export function RewirePanel({
           scene: playbackOnly
             ? data.scene
             : { ...data.scene, directDraw: true },
-          ...(voice && { voiceBytes: voice.wav.length }),
+          ...(voice && { voiceBytes: voiceBytes(voice) }),
           ticket: ticket.current,
           authored: api
             .getSceneElements()
@@ -694,6 +706,7 @@ export function RewirePanel({
         if (!isCurrent()) {
           return;
         }
+        turn.started = Date.now();
         setProgress("转写中");
       }
       save(win, keys.turn, turn);

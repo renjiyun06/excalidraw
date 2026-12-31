@@ -4,6 +4,10 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
 const { chromium } = require("playwright");
+const { maxSeconds, acceptsBytes, block } =
+  require("./voice-limits.mjs").voiceLimits();
+const durationLabel =
+  maxSeconds % 3600 === 0 ? `${maxSeconds / 3600} 小时` : `${maxSeconds} 秒`;
 const {
   openBoard,
   chooseSession,
@@ -192,7 +196,7 @@ async function smoke(browser, mobile) {
         if (mobile) assert.equal(turn.scene.elements[0].id, "figure");
         assert.ok(turn.scene.bounds.every(Number.isFinite));
         assert.match(turn.preview, /^\/9j\//);
-        assert.ok(turn.voiceBytes > 9644 && turn.voiceBytes <= 1920044);
+        assert.ok(acceptsBytes(turn.voiceBytes));
         assert.ok(!("voiceTranscript" in turn.scene));
         assert.equal(turn.scene.directDraw, true);
         return r.fulfill({
@@ -218,8 +222,8 @@ async function smoke(browser, mobile) {
       assert.ok(url.includes(turn.id));
       if (url.includes("/voice/")) {
         const chunk = Buffer.from(req.postDataJSON().data, "base64");
-        assert.equal(data.length, Number(url.split("/").pop()) * 512000);
-        assert.ok(chunk.length <= 512000);
+        assert.equal(data.length, Number(url.split("/").pop()) * block);
+        assert.ok(chunk.length <= block);
         data = Buffer.concat([data, chunk]);
         return r.fulfill({
           status: 202,
@@ -254,6 +258,10 @@ async function smoke(browser, mobile) {
   });
   const record = async () => {
     await p.locator(".rw-stop").waitFor();
+    assert.equal(
+      await voice.getByRole("timer").getAttribute("title"),
+      `最长录制 ${durationLabel}`,
+    );
     await p.locator(".rw-meter[data-signal=live] path[d]").waitFor();
     assert.ok(await send.isDisabled());
     await p.waitForTimeout(1150);
@@ -286,6 +294,10 @@ async function smoke(browser, mobile) {
       };
     });
     idle = await positions();
+    assert.equal(
+      await mic.getAttribute("title"),
+      `语音输入 · 最长 ${durationLabel}，提交时上传`,
+    );
     await capture("initial");
     await testMeter(p, capture);
     assert.equal(calls, 0);

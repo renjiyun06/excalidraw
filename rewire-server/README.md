@@ -68,20 +68,33 @@ node rewire-server/voice-smoke.cjs http://127.0.0.1:3002
 本机语音版用 <http://127.0.0.1:3002/>。局域网入口是 <https://192.168.1.3:3443/>。原来的 3001 站点和浏览器数据保留。不同地址的画稿各自保存，迁移时在旧页面导出 Excalidraw 文件，再在新页面打开。
 
 1. 点「提交」旁的麦克风，允许浏览器录音。可以在空白画板上直接说话，也可以指着已有图形提问。
-2. 录音时波形跟随麦克风音量变化。点原位的方块停止，或等到 60 秒自动停止。点录音时长、缩略波形或播放图标都能试听和暂停。窄屏会精简按钮内容。也可以重录或删除。录音只放在当前标签页内存中，刷新会丢失未提交的录音。切换到后台会停止录音。
+2. 录音时波形跟随麦克风音量变化。点原位的方块停止，或等到麦克风提示的时长上限自动停止。点录音时长、缩略波形或播放图标都能试听和暂停。窄屏会精简按钮内容。也可以重录或删除。录音分段保留在当前标签页，刷新会丢失未提交的录音。切换到后台会停止录音。
 3. 选择空闲会话，点「提交」。画板上传当前画面和录音。Rewire 沿用聊天的讯飞转录服务，只把语音交给讯飞。会话结合转写和画面回答，结果沿用原来的作图、撤销和讲解播放。转写失败时可以在当前页重试。取消会阻止迟到的转写触发新提问，已发往转录服务的音频无法撤回。
 
 手机或其他电脑需要先通过可信渠道取得画板机上的 `D:\excalidraw-lan\voice-https\canvas-root.cer`，核对证书指纹并在设备上信任该根证书。只分发此公开证书，私钥留在画板机。详见 [Caddy 本地 HTTPS](https://caddyserver.com/docs/automatic-https#local-https) 和 [浏览器麦克风权限](https://developer.mozilla.org/zh-CN/docs/Web/API/MediaDevices/getUserMedia)。
 
 ### 运行与验证
 
-本机 `D:\excalidraw-lan\voice-https` 目录下的 `start.ps1` 和 `stop.ps1` 只管理语音版。Caddy 只绑定局域网地址，校验客户端、Host 和 Origin 后转给回环服务。画板网关保留会话权限和每次请求 960 KiB 的上限。新建语音轮次使用 `POST /api/canvas/turns/voice`，随后按顺序上传至 `POST /api/canvas/turns/{id}/voice/{index}`。录音格式为 16 kHz、单声道、16 位 PCM WAV，每块至多 512000 字节，最多四块。只在收到全部数据且校验通过后转录，转录不占用画板请求锁。会话入口 `respondToCanvas:` 的实参可用 `voice` 读取本轮转写，没有语音则返回 nil。普通画板提交流程仍走原接口。
+本机 `D:\excalidraw-lan\voice-https` 目录下的 `start.ps1` 和 `stop.ps1` 只管理语音版。Caddy 只绑定局域网地址，校验客户端、Host 和 Origin 后转给回环服务。画板网关保留会话权限和每次请求 960 KiB 的上限。新建语音轮次使用 `POST /api/canvas/turns/voice`，随后按顺序上传至 `POST /api/canvas/turns/{id}/voice/{index}`。录音格式为单声道 16 位 PCM WAV，最短 300 毫秒，最长 5 小时，每块至多 512000 字节。只在收到全部数据且校验通过后转录，转录不占用画板请求锁。会话入口 `respondToCanvas:` 的实参可用 `voice` 读取本轮转写，没有语音则返回 nil。普通画板提交流程仍走原接口。
+
+前端和网关共用 `rewire-server/voice-limits.mjs`。麦克风经 AudioWorklet 分批生成 16 kHz PCM。若 WAV 连同 44 字节文件头超过 500,000,000 字节，停止时分段将整份录音降至 8 kHz。5 小时对应 288,000,044 字节，按序上传 563 块。试听与上传使用同一个 Blob。请保持页面在前台，切到后台会停止录音。设备需有足够的本地存储空间。旧标签页先提交或删除草稿，再刷新使用新版本。
+
+网关按 500,000,000 字节最多允许 977 块，分块请求独立计数，普通请求和提交继续按原额度限制。服务端每收到一块就刷新 5 分钟上传空闲期限，转写最长 6 小时，最多 200,000 字。客户端从上传完成后开始计算语音轮询时间，为转写后的画板回应再留 1 小时。
+
+上线前先核对 Pharo 的 `integrationVoiceMaxMillis` 为 18,000,000、`integrationVoiceMaxBytes` 为 500,000,000，`validateIntegrationVoice:` 同时校验 8 kHz 和 16 kHz WAV。检查 `RwCanvasVoice` 和网关分片限制已同步。旧服务端缺少这两个上限方法时，画板安装源码回退到 60 秒，不能发布长录音客户端。
+
+接收端验证通过后，将 `gateway.cjs` 和 `voice-limits.mjs` 一起放到网关目录（Node.js 22.13 以上），再切换语音版前端。本机 `voice-https\serve.cjs` 只传配置目录，发布时须保留语音版网关末尾的 `gateway(config, { playbackOnly: false, localPeer: "192.168.1.3" })` 包装，或由启动入口传入这两个选项。直接覆盖会把回环请求映射到另一台主机。
 
 安装到新镜像时先完成本版本画板基础服务和讲解服务，再依次把 `voice.st`、`voice-test.st` 作为独立的 Pharo 表达式求值。语音扩展会核对原方法并跳过已安装版本，不保存镜像。原版 `install.st` 会覆盖扩展，重装后需重新应用扩展。测试使用合成的 WAV 和本地替身。浏览器测试需在项目根目录运行，使用模拟设备并拦截画板 API。
 
 ```powershell
+pnpm exec vitest run excalidraw-app/tests/voice.test.tsx
+node --test rewire-server/canvas-task-gateway-test.cjs
 node rewire-server/voice-smoke.cjs http://127.0.0.1:3002
+node rewire-server/voice-long-smoke.cjs http://127.0.0.1:3002
 ```
+
+长录音测试在独立浏览器里加速生成 5 小时合成输入，检查末尾试听、分块、最后一个采样和模拟长时间等待后的轮询。所有语音提交均由测试拦截。
 
 ## 直接作图和分步讲解
 

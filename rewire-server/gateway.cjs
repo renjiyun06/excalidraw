@@ -4,16 +4,16 @@ const fs = require("node:fs");
 const https = require("node:https");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { voiceLimits } = require("./voice-limits.mjs");
 const MAX = 960 * 1024;
-const VOICE_BLOCK = 512000;
-const VOICE_MAX = 44 + 60 * 32000;
 const ID = /^[a-f0-9]{32}$/;
 const BOARD = /^[a-f0-9]{64}$/;
 
 function gateway(
   config,
-  { playbackOnly = false, localPeer = "192.168.1.5" } = {},
+  { playbackOnly = false, localPeer = "192.168.1.5", voiceMaxSeconds } = {},
 ) {
+  const voice = voiceLimits(voiceMaxSeconds);
   const ca = fs.readFileSync(path.join(config, "rewire-ca.pem"));
   const token = fs
     .readFileSync(path.join(config, "gateway.key"), "utf8")
@@ -64,10 +64,9 @@ function gateway(
     const now = Date.now();
     let rate = rates.get(peer);
     if (!rate || now >= rate.end) {
-      rate = { end: now + 60000, count: 0, submits: 0 };
+      rate = { end: now + 60000, count: 0, submits: 0, blocks: 0 };
       rates.set(peer, rate);
     }
-    if (++rate.count > 180) return reject(429, "rate");
     const route = req.url.split("?")[0];
     // The session interprets the whole submission. Voice only changes how
     // the input is delivered. The browser cannot select an execution mode.
@@ -76,9 +75,17 @@ function gateway(
       /^\/api\/canvas\/turns\/([a-f0-9]{32})\/played\/([a-f0-9]{32})$/.exec(
         route,
       );
-    const block = /^\/api\/canvas\/turns\/([a-f0-9]{32})\/voice\/([0-3])$/.exec(
-      route,
-    );
+    const block =
+      /^\/api\/canvas\/turns\/([a-f0-9]{32})\/voice\/(0|[1-9]\d*)$/.exec(route);
+    // A single legal recording can require 977 sequential requests.
+    if (
+      block
+        ? ++rate.blocks > Math.max(180, 2 * voice.maxBlocks)
+        : ++rate.count > 180
+    )
+      return reject(429, "rate");
+    if (block && Number(block[2]) >= voice.maxBlocks)
+      return reject(404, "not-found");
     if ((voiceStart || block) && (playbackOnly || ip !== "127.0.0.1"))
       return reject(403, "voice-https");
     const playback =
@@ -140,20 +147,38 @@ function gateway(
           const packet = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           if (block) {
             const { data } = packet;
+            const index = Number(block[2]);
+            const limit = Math.min(
+              voice.block,
+              voice.maxBytes - index * voice.block,
+            );
             if (
               typeof data !== "string" ||
               !data.length ||
-              data.length > Math.ceil(VOICE_BLOCK / 3) * 4 ||
+              data.length > Math.ceil(limit / 3) * 4 ||
               data.length % 4 !== 0 ||
               !/^[a-zA-Z0-9+/]+={0,2}$/.test(data) ||
-              Buffer.byteLength(data, "base64") > VOICE_BLOCK
+              Buffer.byteLength(data, "base64") > limit
             )
               return reject(400, "invalid-voice");
+            // An 8 kHz file can exceed five hours while still below 500 MB.
+            // Check its declared duration early. Pharo validates the complete WAV.
+            if (index === 0 && data.length >= 60) {
+              const header = Buffer.from(data.slice(0, 60), "base64");
+              const hz = header.readUInt32LE(24);
+              const bytes = header.readUInt32LE(40) + voice.header;
+              if (
+                (hz !== voice.rate && hz !== voice.lowRate) ||
+                !voice.acceptsBytes(bytes, hz) ||
+                header.readUInt32LE(4) + 8 !== bytes
+              )
+                return reject(400, "invalid-voice");
+            }
             payload = {
               action: "voiceBlock",
               board,
               id: block[1],
-              index: Number(block[2]),
+              index,
               data,
             };
           } else {
@@ -171,13 +196,7 @@ function gateway(
               (typeof ticket !== "string" || !BOARD.test(ticket))
             )
               return reject(400, "invalid-task");
-            if (
-              voiceStart &&
-              (!Number.isSafeInteger(voiceBytes) ||
-                voiceBytes < 9644 ||
-                voiceBytes > VOICE_MAX ||
-                voiceBytes % 2 !== 0)
-            )
+            if (voiceStart && !voice.acceptsBytes(voiceBytes))
               return reject(400, "invalid-voice");
             if (
               (!played &&
@@ -310,7 +329,7 @@ function gateway(
         });
       },
     );
-    upstream.setTimeout(12000, () => upstream.destroy());
+    upstream.setTimeout(block ? 75000 : 12000, () => upstream.destroy());
     upstream.on("error", () => reject(502, "disconnected"));
     upstream.end(body);
   };

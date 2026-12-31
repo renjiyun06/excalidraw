@@ -74,7 +74,10 @@ export async function request<T>(
   data?: unknown,
 ) {
   const abort = new AbortController();
-  const timer = win.setTimeout(() => abort.abort(), 15000);
+  const timer = win.setTimeout(
+    () => abort.abort(),
+    route.includes("/voice/") ? 90000 : 15000,
+  );
   try {
     const response = await win
       .fetch(`/api/canvas/${route}`, {

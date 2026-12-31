@@ -67,7 +67,7 @@ patch value: #start:on: value: '99dd2efac251d1b9bba8192b4029007cd4869c33dbd47666
     value: 'state := session sessionStatus.'
     value: 'session isArchived ifTrue: [ ^ self error: ''unavailable'' code: 409 ].
         state := session sessionStatus.'.
-patch value: #prepareVoice:on: value: 'f4e94ced92317d81c6603f5bccf0f5df633fb0f41a15ecbd6b3d4647473ff5f5'
+patch value: #prepareVoice:on: value: '3982926a600b40187ff5df986dcb860f2b45ae2a434d22d6fc85ddf597cc7170'
     value: 'state := Rewire relay sessionCritical:[session sessionStatus].'
     value: 'state := Rewire relay sessionCritical:[
         session isArchived ifTrue:[^ self error:''unavailable'' code:409].

@@ -228,7 +228,8 @@ submitType := [:source | | start stop |
         with: 'turn := RwCanvasTask fromSubmission: packet.' ].
 
 patch value: RwCanvasVoice value: #prepare:
-    value: #('3b16755ab9f9c8b25d23912b57911b5c58e5e03064b039165f84fe5ff2589570'
+    value: #('33408ee09661f7d0c78fd1186ba5f3d391efafaf0c20ae033e6a2f3ef6bde63d'
+             '3b16755ab9f9c8b25d23912b57911b5c58e5e03064b039165f84fe5ff2589570'
              'bb4fe603c85da0b86d9081132e8be82a51ddd8732c19fea589ab42a245dbb268')
     value: submitType.
 
